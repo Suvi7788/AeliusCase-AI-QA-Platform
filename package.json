@@ -1,0 +1,33 @@
+{
+  "name": "aeliuscase-ai-qa-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-powered QA platform: Azure DevOps User Story -> regression test cases -> Playwright automation -> UAT execution -> failure analysis -> reporting",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c blue,green \"npm run dev -w @aqa/server\" \"npm run dev -w @aqa/web\"",
+    "dev:server": "npm run dev -w @aqa/server",
+    "dev:web": "npm run dev -w @aqa/web",
+    "build": "npm run build -w @aqa/server && npm run build -w @aqa/web",
+    "start": "npm run start -w @aqa/server",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc -p packages/shared --noEmit && tsc -p apps/server --noEmit && tsc -p apps/web --noEmit",
+    "db:migrate": "npm run db:migrate -w @aqa/server",
+    "check:connections": "npm run check:connections -w @aqa/server"
+  },
+  "engines": {
+    "node": ">=20.11"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "concurrently": "^10.1.0",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

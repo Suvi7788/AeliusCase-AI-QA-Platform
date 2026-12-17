@@ -1,0 +1,25 @@
+# Dependencies and builds
+node_modules/
+dist/
+apps/web/dist/
+
+# Secrets and credentials (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+credentials*.json
+storageState*.json
+auth/
+
+# Runtime data: database, evidence, staged scripts, reports
+data/
+!data/.gitkeep
+
+# Logs
+*.log
+logs/
+coverage/
+.vitest/

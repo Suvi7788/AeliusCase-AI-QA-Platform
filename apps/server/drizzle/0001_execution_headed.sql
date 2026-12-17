@@ -1,0 +1,1 @@
+ALTER TABLE `execution_requests` ADD `headed` integer DEFAULT false NOT NULL;
