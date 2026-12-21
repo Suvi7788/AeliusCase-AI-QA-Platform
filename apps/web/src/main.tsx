@@ -10,6 +10,7 @@ import { Layout } from './components/Layout';
 import { DashboardPage } from './pages/Dashboard';
 import { StoryTestingPage } from './pages/StoryTesting';
 import { TestCasesPage } from './pages/TestCases';
+import { TestCaseDetailsPage } from './pages/TestCaseDetails';
 import { AutomationPage } from './pages/Automation';
 import { ExecutionPage } from './pages/Execution';
 import { AnalysisPage } from './pages/Analysis';
@@ -36,6 +37,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               <Route path="/stories" element={<StoryTestingPage />} />
               <Route path="/stories/:id" element={<StoryTestingPage />} />
               <Route path="/test-cases" element={<TestCasesPage />} />
+              <Route path="/test-cases/:id" element={<TestCaseDetailsPage />} />
               <Route path="/automation" element={<AutomationPage />} />
               <Route path="/executions" element={<ExecutionPage />} />
               <Route path="/executions/:id" element={<ExecutionPage />} />

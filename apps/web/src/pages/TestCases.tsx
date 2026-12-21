@@ -1,6 +1,6 @@
 import { Anchor, Badge, Group, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 import { AUTOMATION_STATUSES, type TestCaseDto } from '@aqa/shared';
 import { get } from '../api';
@@ -12,6 +12,7 @@ export function TestCasesPage() {
   const [reviewStatus, setReview] = useState<string | null>(null);
   const [automationStatus, setAuto] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const navigate = useNavigate();
   const qs = new URLSearchParams();
   if (storyId) qs.set('storyId', String(storyId));
   if (reviewStatus) qs.set('reviewStatus', reviewStatus);
@@ -48,11 +49,11 @@ export function TestCasesPage() {
         </Table.Thead>
         <Table.Tbody>
           {data.map((c) => (
-            <Table.Tr key={c.id}>
-              <Table.Td>AQA-{c.id}</Table.Td>
+            <Table.Tr key={c.id} style={{ cursor: 'pointer' }} onClick={() => navigate(`/test-cases/${c.id}`)}>
+              <Table.Td><Anchor component={Link} to={`/test-cases/${c.id}`} size="sm" onClick={(e) => e.stopPropagation()}>AQA-{c.id}</Anchor></Table.Td>
               <Table.Td>{c.adoTestCaseId ?? '—'}</Table.Td>
               <Table.Td maw={420}><Text size="sm">{c.title}</Text></Table.Td>
-              <Table.Td><Anchor component={Link} to={`/stories/${c.storyId}`} size="sm">US{c.storyId}</Anchor></Table.Td>
+              <Table.Td><Anchor component={Link} to={`/stories/${c.storyId}`} size="sm" onClick={(e) => e.stopPropagation()}>US{c.storyId}</Anchor></Table.Td>
               <Table.Td><Text size="xs">{c.module}</Text></Table.Td>
               <Table.Td>{c.priority}</Table.Td>
               <Table.Td><Badge variant="outline" size="sm">{c.testType}</Badge></Table.Td>

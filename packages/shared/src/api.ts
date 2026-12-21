@@ -58,6 +58,8 @@ export const GenerateScriptsInput = z.object({
   testCaseIds: z.array(z.number().int().positive()).min(1).max(50),
   /** Regenerate using the previous script and the evidence of its failed UAT runs. */
   useExecutionFeedback: z.boolean().default(false),
+  /** Optional client-chosen key: progress can then be polled on GET /api/automation/generate/progress/:key. */
+  progressKey: z.string().regex(/^[A-Za-z0-9-]{8,64}$/).optional(),
 });
 
 export const ScriptDecisionInput = z.object({

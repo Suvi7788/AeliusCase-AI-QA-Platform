@@ -6,6 +6,7 @@ import type { ExecutionDto, TestCaseDto } from '@aqa/shared';
 import { get, post, notifyError, notifyOk, withToken } from '../api';
 import { CategoryBadge, ExecBadge, MockBadge, ResultBar, Section, fmtDate } from '../components/common';
 import { StorySelect } from '../components/StorySelect';
+import { OutcomeFilter, matchesOutcome, type OutcomeFilterValue } from '../components/OutcomeFilter';
 
 const STATE_COLOR: Record<string, string> = { pending_approval: 'yellow', queued: 'blue', running: 'indigo', completed: 'teal', failed: 'red', cancelled: 'gray', blocked: 'orange' };
 
@@ -380,7 +381,9 @@ function ExecutionDetail({ id }: { id: number }) {
     refetchInterval: (q) => (['queued', 'running'].includes((q.state.data as any)?.state) ? 2000 : false),
   });
   const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<OutcomeFilterValue>('all');
   if (!e) return null;
+  const shown = e.results.filter((r: any) => matchesOutcome(r.status, outcome));
   const act = async (fn: () => Promise<any>, msg: (r: any) => string) => {
     setBusy(true);
     try {
@@ -428,6 +431,7 @@ function ExecutionDetail({ id }: { id: number }) {
         {e.error && <Alert color={e.state === 'completed' ? 'yellow' : 'red'} style={{ whiteSpace: 'pre-wrap' }}>{e.error}</Alert>}
         {s && <ResultBar passed={s.passed} failed={s.failed} other={s.skipped + s.blocked + s.notRun} />}
         {e.analyzerSummary && <Text size="xs" c="dimmed">Regression framework analyzer: provider {typeof e.analyzerSummary.provider === 'object' && e.analyzerSummary.provider ? `${e.analyzerSummary.provider.name}${e.analyzerSummary.provider.model ? ` (${e.analyzerSummary.provider.model})` : ''}` : (e.analyzerSummary.provider ?? '—')}{e.analyzerSummary.isMock ? ' (mock rules)' : ''}</Text>}
+        {e.results.length > 0 && <OutcomeFilter statuses={e.results.map((r: any) => r.status)} value={outcome} onChange={setOutcome} />}
         <Table withTableBorder>
           <Table.Thead>
             <Table.Tr>
@@ -440,7 +444,10 @@ function ExecutionDetail({ id }: { id: number }) {
             </Table.Tr>
           </Table.Thead>
           <Table.Tbody>
-            {e.results.map((r: any) => (
+            {shown.length === 0 && e.results.length > 0 && (
+              <Table.Tr><Table.Td colSpan={6}><Text size="sm" c="dimmed">No {outcome} tests in this run.</Text></Table.Td></Table.Tr>
+            )}
+            {shown.map((r: any) => (
               <Table.Tr key={r.id}>
                 <Table.Td maw={360}><Anchor component={Link} to={`/results/${r.id}`} size="sm">{r.title}</Anchor><Text size="xs" c="dimmed">{r.file}</Text></Table.Td>
                 <Table.Td><ExecBadge status={r.status} /></Table.Td>

@@ -36,6 +36,7 @@ import type { AppContext } from './context.js';
 import { AppError, badRequest } from './services/errors.js';
 import { StoryService } from './services/stories.js';
 import { TestCaseService } from './services/test-cases.js';
+import { ProgressTracker } from './services/progress.js';
 import { AutomationService } from './services/automation.js';
 import { ExecutionService } from './services/executions.js';
 import { FailureService } from './services/failures.js';
@@ -126,6 +127,7 @@ function safeEqual(a: string, b: string) {
 }
 
 export async function buildApp(ctx: AppContext, services = createServices(ctx)): Promise<FastifyInstance> {
+  const generationProgress = new ProgressTracker();
   const app = Fastify({
     logger: {
       level: ctx.config.logLevel,
@@ -265,7 +267,20 @@ export async function buildApp(ctx: AppContext, services = createServices(ctx)):
   });
   app.post('/api/automation/generate', async (req) => {
     const b = parse(GenerateScriptsInput, req.body);
-    return automation.generate(b.testCaseIds, actorOf(req, true), { useExecutionFeedback: b.useExecutionFeedback });
+    const actor = actorOf(req, true);
+    const progress = generationProgress.reporter(b.progressKey, 6);
+    try {
+      const r = await automation.generate(b.testCaseIds, actor, { useExecutionFeedback: b.useExecutionFeedback, progress: progress.step });
+      progress.finish();
+      return r;
+    } catch (e) {
+      progress.finish(e instanceof Error ? e.message : 'Generation failed');
+      throw e;
+    }
+  });
+  app.get('/api/automation/generate/progress/:key', async (req) => {
+    const { key } = parse(z.object({ key: z.string().regex(/^[A-Za-z0-9-]{8,64}$/) }), req.params);
+    return { progress: generationProgress.get(key) };
   });
   app.post('/api/automation/scripts/:id/validate', async (req) => automation.revalidate(parse(IdParam, req.params).id, actorOf(req, false)));
   app.post('/api/automation/scripts/:id/promote', async (req) => automation.promote(parse(IdParam, req.params).id, actorOf(req, true), parse(ScriptDecisionInput, req.body).comment));

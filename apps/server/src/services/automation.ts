@@ -222,7 +222,9 @@ export class AutomationService {
     return { previousCode: previous ? previous.code.slice(0, 60_000) : null, failures, pageSnapshot, acceptedFixes };
   }
 
-  async generate(testCaseIds: number[], actor: string, opts: { useExecutionFeedback?: boolean } = {}) {
+  async generate(testCaseIds: number[], actor: string, opts: { useExecutionFeedback?: boolean; progress?: (step: number, label: string) => void } = {}) {
+    const progress = opts.progress ?? (() => {});
+    progress(1, 'Checking the test cases');
     const cases = this.cases.getMany(testCaseIds);
     if (cases.length !== testCaseIds.length) throw notFound('One or more test cases');
     const unapproved = cases.filter((c) => c.reviewStatus !== 'approved');
@@ -233,6 +235,7 @@ export class AutomationService {
     if (storyIds.length !== 1) throw badRequest('Generate scripts for one user story at a time.');
     const storyId = storyIds[0]!;
     const { story } = this.stories.getStory(storyId);
+    progress(2, 'Reading the regression framework');
     const catalog = this.wrapRegression(() => this.ctx.framework.catalog());
 
     const provisionalName = `us${storyId}-regression.spec.js`;
@@ -248,10 +251,13 @@ export class AutomationService {
       caseType: c.caseType,
       module: c.module,
     }));
+    progress(3, 'Selecting reusable page objects and helpers');
     const sources = selectSourcesForPrompt(catalog, scriptCases, (rel) => this.ctx.framework.readSource(rel));
     const feedback = opts.useExecutionFeedback ? this.executionFeedback(testCaseIds) : null;
+    progress(4, 'Writing the Playwright script with AI');
     const res = await runScriptGenerator(this.ctx.runner, { story, testCases: scriptCases, catalog, sources, targetRelPath: provisionalTarget, actor, feedback });
 
+    progress(5, 'Saving the staged script');
     const fileName = safeSpecFileName(res.output.fileName, storyId);
     const targetPath = this.wrapRegression(() => this.ctx.framework.targetRelPath(storyId, fileName));
     const code = finalizeScript(res.output.code, { storyId, testCases: scriptCases, provider: res.provider, isMock: res.isMock });
@@ -260,6 +266,7 @@ export class AutomationService {
     fs.mkdirSync(path.dirname(stagedAbs), { recursive: true });
     fs.writeFileSync(stagedAbs, code, 'utf8');
 
+    progress(6, 'Validating the script');
     const validation = validateScript({ code, targetRelPath: targetPath, repoRoot: this.ctx.config.regression.projectPath, catalog, expectedTestCaseIds: testCaseIds });
     const row = this.ctx.db
       .insert(automationScripts)

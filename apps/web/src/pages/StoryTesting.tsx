@@ -545,7 +545,7 @@ function CaseRow({ c, checked, toggle, onEdit, onApprove, act }: { c: TestCaseDt
   );
 }
 
-function PublishModal({ opened, ids, storyId, onClose, onDone }: { opened: boolean; ids: number[]; storyId: number; onClose: () => void; onDone: () => void }) {
+export function PublishModal({ opened, ids, storyId, onClose, onDone }: { opened: boolean; ids: number[]; storyId: number; onClose: () => void; onDone: () => void }) {
   const [planId, setPlanId] = useState<number | ''>('');
   const [planName, setPlanName] = useState('');
   const [busy, setBusy] = useState(false);
