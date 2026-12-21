@@ -185,14 +185,45 @@ export type BulkReviewInput = z.infer<typeof BulkReviewInput>;
 /** Reopening a reviewed analysis (back to Pending): QA leads, reason required. */
 export const ReopenInput = z.object({ confirm: z.literal(true), reason: z.string().trim().min(10).max(2000) });
 
+/**
+ * A bug severity as the Azure DevOps process names it ("2 - Major" in some processes, "2 - High" in others).
+ * The allowed list comes from the project (GET /api/azure/bug-fields); publishing maps by the leading number.
+ */
+export const BugSeverityValue = z.string().trim().max(60).regex(/^\d\s*-\s*\S/, 'Severity looks like "2 - Major"');
+
 export const BugEditInput = z.object({
   title: z.string().min(5).max(250).optional(),
   reproSteps: z.array(z.string().max(2000)).max(50).optional(),
   expectedResult: z.string().max(4000).optional(),
   actualResult: z.string().max(4000).optional(),
-  severity: Severity.optional(),
+  severity: BugSeverityValue.optional(),
   priority: z.number().int().min(1).max(4).optional(),
 });
+
+/** A bug drafted from a failed result (Execution Centre › result › Confirm defect & draft bug), as QA edited it. */
+export const BugFromResultInput = z.object({
+  title: z.string().trim().min(5).max(250),
+  reproSteps: z.array(z.string().trim().min(1).max(2000)).min(1).max(50),
+  expectedResult: z.string().trim().min(1).max(4000),
+  actualResult: z.string().trim().min(1).max(4000),
+  severity: BugSeverityValue,
+  priority: z.number().int().min(1).max(4),
+  /** How QA verified the defect (stored on the analysis review and in the audit log). */
+  comment: z.string().max(2000).optional(),
+});
+
+/** Publishing an approved bug: explicit confirmation, and optionally which evidence files to attach. */
+export const BugPublishInput = z.object({
+  confirm: z.literal(true),
+  attachmentIds: z.array(z.number().int().positive()).max(20).optional(),
+});
+
+// ---------------- AI QA Assistant ----------------
+export const ConversationInput = z.object({ title: z.string().trim().min(1).max(120).optional() });
+export const AssistantMessageInput = z.object({ text: z.string().trim().min(1).max(8000) });
+/** Confirms a proposed assistant action; input replaces the proposed input when QA edited it (validated again). */
+export const ActionConfirmInput = z.object({ confirm: z.literal(true), input: z.unknown().optional() });
+export const ActionRejectInput = z.object({ reason: z.string().max(2000).optional() });
 
 // ---------------- Response DTOs ----------------
 
@@ -219,7 +250,7 @@ export interface TestCaseDto {
   duplicateReason: string | null;
   similarity: number | null;
   lastExecutionStatus: z.infer<typeof ExecutionStatus> | null;
-  origin: 'generated' | 'manual';
+  origin: 'generated' | 'manual' | 'assistant';
   createdAt: string;
   updatedAt: string;
 }
@@ -239,6 +270,8 @@ export interface ScriptDto {
   createdAt: string;
   promotedAt: string | null;
   approvedBy: string | null;
+  /** Set when a newer version replaced this one (it is then stored as 'rejected'); null if rejected by a reviewer. */
+  supersededBy: number | null;
 }
 
 export interface ScriptValidationIssue {
@@ -331,7 +364,7 @@ export interface BugDto {
   reproSteps: string[];
   expectedResult: string;
   actualResult: string;
-  severity: z.infer<typeof Severity>;
+  severity: string;
   priority: number;
   status: z.infer<typeof BugStatus>;
   adoBugId: number | null;

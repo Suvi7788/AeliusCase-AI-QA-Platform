@@ -453,6 +453,32 @@ export class AzureDevOpsService {
     return res.url;
   }
 
+  private bugFieldCache: { at: number; value: { severity: string[]; priority: string[] } } | null = null;
+
+  /** Allowed Severity and Priority values of the project's Bug type (they differ by process). Cached for 10 minutes. */
+  async bugFieldOptions(): Promise<{ severity: string[]; priority: string[] }> {
+    if (this.bugFieldCache && Date.now() - this.bugFieldCache.at < 600_000) return this.bugFieldCache.value;
+    const allowed = async (ref: string) =>
+      (await this.client.request<{ allowedValues?: string[] }>(`_apis/wit/workitemtypes/Bug/fields/${ref}`, { query: { $expand: 'allowedValues' } })).allowedValues ?? [];
+    const value = { severity: await allowed('Microsoft.VSTS.Common.Severity'), priority: await allowed('Microsoft.VSTS.Common.Priority') };
+    this.bugFieldCache = { at: Date.now(), value };
+    return value;
+  }
+
+  /**
+   * Bugs in the project whose title contains ALL the given words (read-only; newest first), to spot duplicates before a
+   * new bug is drafted. Words are limited to letters, digits and dashes so they cannot change the WIQL query.
+   */
+  async searchBugs(words: string[], top = 10): Promise<{ id: number; title: string; state: string; createdDate: string | null }[]> {
+    const clean = [...new Set(words.map((w) => w.replace(/[^\p{L}\p{N}-]/gu, '')).filter((w) => w.length >= 3))].slice(0, 6);
+    if (!clean.length) return [];
+    const where = clean.map((w) => `[System.Title] CONTAINS '${w}'`).join(' AND ');
+    const ids = await this.wiql(`SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Bug' AND ${where} ORDER BY [System.CreatedDate] DESC`, top);
+    if (!ids.length) return [];
+    const items = await this.getWorkItemsBatch(ids, ['System.Id', 'System.Title', 'System.State', 'System.CreatedDate']);
+    return items.map((w) => ({ id: w.id, title: String(w.fields['System.Title'] ?? ''), state: String(w.fields['System.State'] ?? ''), createdDate: (w.fields['System.CreatedDate'] as string | undefined) ?? null }));
+  }
+
   async findOpenBugByTitle(title: string): Promise<number | null> {
     const ids = await this.wiql(
       `SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = 'Bug' AND [System.State] NOT IN ('Closed','Done','Removed','Resolved') AND [System.Title] = '${title.replace(/'/g, "''")}'`,
@@ -475,9 +501,20 @@ export class AzureDevOpsService {
     extraInfo?: string;
   }): Promise<number> {
     this.assertWritable('create bug');
+    // "Precondition: …" lines become their own list; the failed action ("<-- fails here") is shown in red.
+    const pre = input.reproSteps.filter((x) => /^precondition:\s*/i.test(x)).map((x) => x.replace(/^precondition:\s*/i, ''));
+    const desc = input.reproSteps.filter((x) => /^description:\s*/i.test(x)).map((x) => x.replace(/^description:\s*/i, ''));
+    const act = input.reproSteps.filter((x) => !/^(precondition|description):\s*/i.test(x));
+    const stepHtml = (x: string) => {
+      const failed = x.includes('<-- fails here');
+      const text = escapeHtml(x.replace(/\s*<-- fails here.*$/, ''));
+      return failed ? `<li><span style="color:#c00"><b>${text}</b> &larr; fails here</span></li>` : `<li>${text}</li>`;
+    };
     const repro = [
+      desc.length ? `<div><b>Description</b></div>${desc.map((x) => textToHtml(x)).join('')}` : '',
+      pre.length ? `<div><b>Preconditions</b></div><ul>${pre.map((x) => `<li>${escapeHtml(x)}</li>`).join('')}</ul>` : '',
       '<div><b>Steps to reproduce</b></div>',
-      `<ol>${input.reproSteps.map((s) => `<li>${escapeHtml(s)}</li>`).join('')}</ol>`,
+      `<ol>${act.map(stepHtml).join('')}</ol>`,
       `<div><b>Expected result</b></div>${textToHtml(input.expectedResult)}`,
       `<div><b>Actual result</b></div>${textToHtml(input.actualResult)}`,
       `<div><b>Environment</b>: ${escapeHtml(input.environment)}</div>`,
@@ -493,7 +530,8 @@ export class AzureDevOpsService {
     ];
     if (this.write.areaPath) ops.push({ op: 'add', path: '/fields/System.AreaPath', value: this.write.areaPath });
     if (this.write.iterationPath) ops.push({ op: 'add', path: '/fields/System.IterationPath', value: this.write.iterationPath });
-    if (input.storyId) ops.push({ op: 'add', path: '/relations/-', value: { rel: LINK.related, url: this.client.workItemApiUrl(input.storyId) } });
+    // The bug is created as a CHILD of the user story it was found in (the story is its parent).
+    if (input.storyId) ops.push({ op: 'add', path: '/relations/-', value: { rel: LINK.parent, url: this.client.workItemApiUrl(input.storyId), attributes: { comment: 'Defect found by AeliusCase AI QA regression' } } });
     if (input.testCaseAdoId) ops.push({ op: 'add', path: '/relations/-', value: { rel: LINK.testedBy, url: this.client.workItemApiUrl(input.testCaseAdoId) } });
     for (const a of input.attachmentUrls) {
       ops.push({ op: 'add', path: '/relations/-', value: { rel: LINK.attachedFile, url: a.url, attributes: { comment: a.name } } });

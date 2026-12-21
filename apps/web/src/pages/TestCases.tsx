@@ -1,10 +1,11 @@
-import { Anchor, Badge, Group, Select, Stack, Table, Text, TextInput, Title, NumberInput } from '@mantine/core';
+import { Anchor, Badge, Group, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { useState } from 'react';
 import { AUTOMATION_STATUSES, type TestCaseDto } from '@aqa/shared';
 import { get } from '../api';
 import { AutomationBadge, DuplicateBadge, ExecBadge, ReviewBadge } from '../components/common';
+import { StorySelect } from '../components/StorySelect';
 
 export function TestCasesPage() {
   const [storyId, setStoryId] = useState<number | ''>('');
@@ -23,7 +24,7 @@ export function TestCasesPage() {
     <Stack>
       <Title order={2}>Test Case Management</Title>
       <Group>
-        <NumberInput placeholder="User story" value={storyId} onChange={(v) => setStoryId(typeof v === 'number' ? v : '')} w={140} />
+        <StorySelect placeholder="User story (search ID or title)" value={storyId} onChange={(v) => setStoryId(v ?? '')} w={320} />
         <Select placeholder="Review status" clearable data={['draft', 'approved', 'rejected']} value={reviewStatus} onChange={setReview} w={160} />
         <Select placeholder="Automation status" clearable data={[...AUTOMATION_STATUSES]} value={automationStatus} onChange={setAuto} w={190} />
         <TextInput placeholder="Search title, module, Azure id" value={search} onChange={(e) => setSearch(e.currentTarget.value)} w={260} />

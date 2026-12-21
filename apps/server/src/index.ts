@@ -12,6 +12,7 @@ async function main() {
   const services = createServices(ctx);
   const app = await buildApp(ctx, services);
   services.executions.recover();
+  services.assistant.recover();
   // Executions ingested before attempts were stored get their attempts, timelines and logs (idempotent).
   try {
     const b = services.results.backfill();

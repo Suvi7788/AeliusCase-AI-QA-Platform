@@ -513,3 +513,45 @@ describe('AI analysis review priority', () => {
     expect(analysisPriority(null, null)).toBe('Medium');
   });
 });
+
+describe('bug repro steps: one simple action per line', async () => {
+  const { splitStep, reproStepsFor, FAIL_MARK } = await import('../src/services/repro-steps.js');
+  it('splits a compound step at then / and / commas that start a new action, and paths at ">"', () => {
+    expect(splitStep('Session A: from the AeliusCase dashboard, open AQA-MOVE-SRC > Docs, open Move to Different Case on the test document, then select AQA-MOVE-TGT and click Move Document')).toEqual([
+      'Session A: Go to the AeliusCase dashboard',
+      'Session A: Open AQA-MOVE-SRC',
+      'Session A: Open Docs',
+      'Session A: Open Move to Different Case on the test document',
+      'Session A: Select AQA-MOVE-TGT',
+      'Session A: Click Move Document',
+    ]);
+  });
+  it('keeps lists that are not new actions, splits sentences and repairs shortened clauses', () => {
+    expect(splitStep('Check that Type, Category and Note are kept')).toEqual(['Check that Type, Category and Note are kept']);
+    expect(splitStep('Search for and click AUTO-TGT, then click Move Document')).toEqual(['Search for AUTO-TGT', 'Click AUTO-TGT', 'Click Move Document']);
+    expect(splitStep('Open the injury details of SRC, then of TGT')).toEqual(['Open the injury details of SRC', 'Open the injury details of TGT']);
+    expect(splitStep('Open X > Docs. Click ··· on the document and choose Move')).toEqual(['Open X', 'Open Docs', 'Click ··· on the document', 'Choose Move']);
+    expect(splitStep('Move the document to TGT through ··· > Move > Confirm Move')).toEqual(['Click ··· (to move the document to TGT)', 'Click Move', 'Click Confirm Move']);
+  });
+  it('leaves out teardown and repeat-the-steps housekeeping', () => {
+    expect(splitStep('Click Cancel. Teardown: delete the test document')).toEqual(['Click Cancel']);
+    expect(splitStep('Teardown: delete the document. Repeat the steps for the next case type')).toEqual([]);
+  });
+  it('lists preconditions first and marks only the last action of the failed step', () => {
+    const steps = [{ stepNo: 1, action: 'Open A > Docs' }, { stepNo: 2, action: 'Select B and click Move' }, { stepNo: 3, action: 'Click Confirm' }];
+    expect(reproStepsFor(['Logged in'], steps, 2)).toEqual(['Precondition: Logged in', 'Open A', 'Open Docs', 'Select B', `Click Move  ${FAIL_MARK}`]);
+    expect(reproStepsFor([], steps, null)).toHaveLength(5);
+  });
+});
+
+describe('bug severity matches the Azure DevOps process', async () => {
+  const { matchAllowed } = await import('../src/services/failures.js');
+  const allowed = ['1 - Critical', '2 - Major', '3 - Moderate', '4 - Minor'];
+  it('keeps an allowed value, maps by number otherwise, and refuses an unknown one', () => {
+    expect(matchAllowed('2 - Major', allowed, 'Severity')).toBe('2 - Major');
+    expect(matchAllowed('3 - Medium', allowed, 'Severity')).toBe('3 - Moderate');
+    expect(matchAllowed('4 - Low', allowed, 'Severity')).toBe('4 - Minor');
+    expect(() => matchAllowed('9 - Unknown', allowed, 'Severity')).toThrow(/Choose one of: 1 - Critical/);
+    expect(matchAllowed('3 - Medium', [], 'Severity')).toBe('3 - Medium');
+  });
+});

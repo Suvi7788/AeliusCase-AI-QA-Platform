@@ -48,6 +48,7 @@ Errors: `{ "error": "<CODE>", "message": "...", "details"?: [...] }` with 400 (v
 |---|---|---|
 | GET | `/automation/framework` | framework status and catalogue summary |
 | GET | `/automation/scripts?storyId=` · `/automation/scripts/:id` | |
+| GET | `/automation/accepted-fixes?storyId=` | Accepted script fixes, tracked: `stage` waiting / in_review / live / verified / still_failing / resolved / superseded, `appliedInScriptIds`, `reviewScriptId`, `liveScriptId`, `check` (the first Passed/Failed result after the fix went live) and `targetScriptId` (the script to regenerate). Read-only. |
 | POST | `/automation/generate` | `{ testCaseIds: [] }` (approved, one story) → staged + validated script |
 | POST | `/automation/scripts/:id/validate` | re-validate |
 | POST | `/automation/scripts/:id/promote` | `{ confirm: true, comment? }` |
@@ -113,7 +114,10 @@ Filters (all optional, combinable): `from`, `to` (YYYY-MM-DD), `status`, `execut
 | GET | `/bugs` | |
 | PATCH | `/bugs/:id` | `title, reproSteps[], expectedResult, actualResult, severity, priority` |
 | POST | `/bugs/:id/approve` · `/bugs/:id/reject` | |
-| POST | `/bugs/:id/publish` | `{ confirm: true }` (approved bugs only) |
+| POST | `/bugs/:id/publish` | `{ confirm: true, attachmentIds?: number[] }`. Publishes an **approved** bug to Azure DevOps as a **child of its user story** (Parent link), Tested By its Azure test case, with the chosen evidence of that failure attached (default: its screenshots and recordings). Reuses an open bug with the same title. |
+| GET | `/azure/bug-fields` | Severity and Priority values the Azure DevOps project accepts for bugs (`source: azure-devops`), or the platform defaults when Azure DevOps cannot be read. Publishing maps a severity to the project value with the same number (e.g. 3 - Medium → 3 - Moderate) and refuses unknown values before uploading anything. |
+| GET | `/results/:id/bug?failedStep=` | Prefilled bug for a failed result (not saved): repro steps up to the failed step, expected/actual result, evidence files (`selected` = proposed proof), the existing bug for this failure if any, and whether Azure DevOps writes are enabled. |
+| POST | `/results/:id/bug` | `{ title, reproSteps[], expectedResult, actualResult, severity, priority, comment? }` → saves the bug **draft** (or updates this failure's draft) and marks a pending AI analysis of the result "defect confirmed". Nothing is sent to Azure DevOps. |
 
 ## Reports
 
@@ -123,3 +127,19 @@ Filters (all optional, combinable): `from`, `to` (YYYY-MM-DD), `status`, `execut
 | GET | `/reports/story/:id?format=json\|md\|html` | live report |
 | POST | `/reports/story/:id` | save HTML, Markdown and JSON to `data/reports` |
 | GET | `/reports/files/:name` | download a saved report |
+
+## AI QA Assistant
+
+See [AI_QA_ASSISTANT.md](AI_QA_ASSISTANT.md) for tools and safeguards.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/assistant/tools` | Tool registry: name, kind (read / write), description |
+| GET | `/assistant/conversations` | Conversations (not deleted), newest first, with `proposedActions` and `busy` |
+| POST | `/assistant/conversations` | `{ title? }` |
+| GET | `/assistant/conversations/:id` | Conversation with `messages` (user / assistant / tool; status pending / complete / error; progress) and `actions` (read / write; status; input, output, error, confirmText) |
+| PATCH | `/assistant/conversations/:id` | `{ title }` |
+| DELETE | `/assistant/conversations/:id` | Hides it (kept for the audit trail); 409 while a reply is in progress |
+| POST | `/assistant/conversations/:id/messages` | `{ text }` → 202 `{ userMessageId, assistantMessageId }`; the reply runs in the background; 409 while one is in progress |
+| POST | `/assistant/actions/:id/confirm` | `{ confirm: true, input? }` (X-QA-User required): runs a **proposed write action** as the reviewer; `input` (QA's edit) is validated; 409 if not proposed |
+| POST | `/assistant/actions/:id/reject` | `{ reason? }` |

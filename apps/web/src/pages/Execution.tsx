@@ -1,10 +1,11 @@
-import { Alert, Anchor, Badge, Button, Checkbox, Code, Group, Loader, NumberInput, Paper, ScrollArea, SegmentedControl, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
+import { Alert, Anchor, Badge, Button, Checkbox, Code, Group, Loader, Paper, ScrollArea, SegmentedControl, Select, Stack, Table, Text, TextInput, Title } from '@mantine/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import type { ExecutionDto, TestCaseDto } from '@aqa/shared';
 import { get, post, notifyError, notifyOk, withToken } from '../api';
 import { CategoryBadge, ExecBadge, MockBadge, ResultBar, Section, fmtDate } from '../components/common';
+import { StorySelect } from '../components/StorySelect';
 
 const STATE_COLOR: Record<string, string> = { pending_approval: 'yellow', queued: 'blue', running: 'indigo', completed: 'teal', failed: 'red', cancelled: 'gray', blocked: 'orange' };
 
@@ -16,7 +17,8 @@ export function ExecutionPage() {
       <Text size="sm" c="dimmed">Request and approve test runs. Latest results, every execution and all test runs are in the <Anchor component={Link} to="/results">Execution Centre</Anchor>.</Text>
       <NewExecution />
       <AwaitingApproval />
-      {id && <ExecutionDetail id={Number(id)} />}
+      <RunQueue />
+      {id &&<ExecutionDetail id={Number(id)} />}
       <ExecutionList />
     </Stack>
   );
@@ -70,7 +72,7 @@ function NewExecution() {
           <SegmentedControl value={scope} onChange={(v) => setScope(v as any)} data={[{ value: 'story', label: 'User Story regression' }, { value: 'regression', label: 'Broader regression (grep)' }]} />
           <Select label="Environment" data={cfg.data?.regression.allowedEnvs ?? ['uat']} value={env} onChange={setEnv} w={140} description="UAT only; production is refused" />
           {scope === 'story' ? (
-            <NumberInput label="User story" value={storyId} onChange={(v) => { setStoryId(typeof v === 'number' ? v : ''); setSelected([]); }} w={140} />
+            <StorySelect label="User story" value={storyId} onChange={(v) => { setStoryId(v ?? ''); setSelected([]); }} w={320} />
           ) : (
             <TextInput label="Playwright --grep" value={grep} onChange={(e) => setGrep(e.currentTarget.value)} w={260} />
           )}
@@ -218,6 +220,118 @@ function AwaitingApproval() {
         </Stack>
       </ScrollArea.Autosize>
       <Text size="xs" c="dimmed" mt="xs">Approved runs queue and run one at a time, in order. Tick runs to approve or cancel several at once.</Text>
+    </Paper>
+  );
+}
+
+/**
+ * Approved runs that are running or waiting their turn. Runs execute one at a time, so at most one is Running.
+ * Cancelling a queued run means it never starts; cancelling the running one stops its Playwright process and records
+ * the run as Cancelled (results already finished in that run are kept). Queued runs are cancelled before the running
+ * one, so the next run in line does not start in between.
+ */
+function RunQueue() {
+  const qc = useQueryClient();
+  const { data = [] } = useQuery<ExecutionDto[]>({ queryKey: ['executions'], queryFn: () => get('/api/executions'), refetchInterval: 5000 });
+  const [busy, setBusy] = useState<string | null>(null);
+  const [picked, setPicked] = useState<number[]>([]);
+  const active = data.filter((e) => e.state === 'running' || e.state === 'queued').sort((a, b) => (a.state === b.state ? a.id - b.id : a.state === 'running' ? -1 : 1));
+  const selected = picked.filter((id) => active.some((e) => e.id === id));
+  if (!active.length) return null;
+
+  const cancel = async (ids: number[]) => {
+    const rows = active.filter((e) => ids.includes(e.id));
+    const running = rows.filter((e) => e.state === 'running');
+    const queued = rows.filter((e) => e.state === 'queued');
+    const parts = [
+      queued.length ? `${queued.length} queued run(s) will not start` : '',
+      running.length ? `the running test${running.length > 1 ? 's' : ''} (${running.map((e) => e.runId).join(', ')}) will be stopped now and recorded as Cancelled` : '',
+    ].filter(Boolean);
+    if (!window.confirm(`Cancel ${rows.length} run(s)? ${parts.join('; ')}.`)) return;
+    setBusy('cancel');
+    const failed: string[] = [];
+    let done = 0;
+    try {
+      if (queued.length) {
+        // Queued first, so the next run in line cannot start when the running one stops.
+        const r = await post('/api/executions/bulk', { confirm: true, action: 'cancel', ids: queued.map((e) => e.id) });
+        done += r.succeeded.length;
+        failed.push(...r.failed.map((f: any) => `RUN #${f.id}: ${f.error}`));
+      }
+      for (const e of running) {
+        try {
+          await post(`/api/executions/${e.id}/cancel`);
+          done += 1;
+        } catch (err) {
+          failed.push(`${e.runId}: ${(err as Error).message}`);
+        }
+      }
+      if (failed.length) notifyError(new Error(`${done} cancelled; ${failed.length} could not be cancelled: ${failed.join(' · ')}`));
+      else notifyOk(`${done} run(s) cancelled.`);
+      setPicked([]);
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setBusy(null);
+      qc.invalidateQueries({ queryKey: ['executions'] });
+      qc.invalidateQueries({ queryKey: ['execution'] });
+    }
+  };
+
+  const allPicked = selected.length === active.length;
+  const runningCount = active.filter((e) => e.state === 'running').length;
+  return (
+    <Paper withBorder p="md" style={{ borderLeft: '4px solid var(--mantine-color-indigo-6)' }}>
+      <Group justify="space-between" mb="xs">
+        <Group gap="sm">
+          <Checkbox
+            aria-label="Select all running and queued runs"
+            checked={allPicked}
+            indeterminate={selected.length > 0 && !allPicked}
+            onChange={() => setPicked(allPicked ? [] : active.map((e) => e.id))}
+          />
+          <Text fw={700}>Running &amp; queued ({runningCount} running, {active.length - runningCount} queued)</Text>
+          {selected.length > 0 && <Text size="sm" c="dimmed">{selected.length} selected</Text>}
+        </Group>
+        <Group gap="xs">
+          {selected.length > 0 ? (
+            <>
+              <Button size="xs" color="red" variant="light" loading={busy === 'cancel'} disabled={Boolean(busy)} onClick={() => cancel(selected)}>Cancel selected ({selected.length})</Button>
+              <Button size="xs" variant="subtle" onClick={() => setPicked([])}>Clear</Button>
+            </>
+          ) : (
+            <Button size="xs" color="red" variant="light" loading={busy === 'cancel'} disabled={Boolean(busy)} onClick={() => cancel(active.map((e) => e.id))}>Cancel all ({active.length})</Button>
+          )}
+        </Group>
+      </Group>
+      <ScrollArea.Autosize mah={360}>
+        <Stack gap="xs">
+          {active.map((e, i) => (
+            <Group key={e.id} justify="space-between" wrap="nowrap">
+              <Group gap="sm" wrap="nowrap">
+                <Checkbox
+                  aria-label={`Select ${e.runId}`}
+                  checked={selected.includes(e.id)}
+                  onChange={() => setPicked((s) => (s.includes(e.id) ? s.filter((x) => x !== e.id) : [...s, e.id]))}
+                />
+                <div>
+                  <Group gap="xs">
+                    <Anchor component={Link} to={`/executions/${e.id}`} fw={600}>{e.runId}</Anchor>
+                    <Badge color={STATE_COLOR[e.state]} size="sm">{e.state === 'running' ? 'Running' : `Queued #${i + 1 - runningCount}`}</Badge>
+                    <Text size="sm">{e.name}</Text>
+                    {e.headed && <Badge variant="outline" size="sm">headed</Badge>}
+                  </Group>
+                  <Text size="xs" c="dimmed">
+                    {e.scope === 'story' ? `US${e.storyId}: ${e.testCaseIds.map((x) => `AQA-${x}`).join(', ')}` : `grep ${e.grep}`} · {e.environment.toUpperCase()} · {e.state === 'running' ? `started ${fmtDate(e.startedAt)}` : `approved by ${e.approvedBy ?? '—'}`}
+                  </Text>
+                </div>
+              </Group>
+              <Button size="xs" color="red" variant="subtle" disabled={Boolean(busy)} onClick={() => cancel([e.id])}>{e.state === 'running' ? 'Stop' : 'Cancel'}</Button>
+            </Group>
+          ))}
+        </Stack>
+      </ScrollArea.Autosize>
+      <Text size="xs" c="dimmed" mt="xs">Runs execute one at a time. Cancelling a queued run means it never starts; stopping the running one ends its test now and records it as Cancelled.</Text>
     </Paper>
   );
 }

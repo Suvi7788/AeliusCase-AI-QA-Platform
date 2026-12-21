@@ -73,9 +73,39 @@ Design: [docs/AI_ANALYSIS_REVIEW.md](docs/AI_ANALYSIS_REVIEW.md). Migration `000
 | Nothing deleted | Done | Counts unchanged after migration (32 analyses, 58 results, 381 attachments) and after every test action (R6) |
 | Behaviour change | — | Reviewing an already-reviewed analysis is now refused (409) instead of silently re-applied; test 13 updated |
 
+## Phase 11 — workflow improvements (2026-12-17 … 2026-12-18)
+
+| Change | Verification |
+|---|---|
+| Accept script fix feeds regeneration; **Script fixes** tab tracks each accepted fix: Regenerate → Review & promote → Rerun → Verified / Still failing (nav badge, links from AI Analysis) | Integration 11e; live: US 26559 fixes #33–#83 verified across v8–v10 |
+| Run Tests: bulk approve, **Running & queued** panel with cancel/stop (selected or all) | Integration 11d; browser check with writes blocked |
+| Searchable user-story dropdown on Test Cases, Run Tests, Execution Centre, AI Analysis | Browser check |
+| Automation Management: current versions only (older ones "replaced by #N" behind a switch) | Browser check |
+| Result page: recording preview skips the blank start; **Steps followed** with the failed step in red; test.step markers required in generated scripts | Browser check on results #233/#236 |
+| **Confirm defect & draft bug** from a result: prefilled, one action per step (reorderable), evidence chooser incl. videos; reported as a **child of the user story** with the project's own severity values | Integration 13, 13b; unit tests; live: bug draft #1 reported as Azure DevOps bug 26893 |
+| Regression pack (with approval): login handles UAT's "Active Session Detected" prompt; login.spec.js reads credentials from .env | Live runs RUN-000097 onward; login.spec passed on UAT |
+
+## Phase 12 — AI QA Assistant (2026-12-20)
+
+Design and usage: [docs/AI_QA_ASSISTANT.md](docs/AI_QA_ASSISTANT.md). Migration `0005_assistant_chat` (database backed up first: `data/backups/aqa-before-0005-2026-12-20.sqlite`).
+
+| Requirement | Status | Verification |
+|---|---|---|
+| Sidebar page, chat UI (history, new/reopen/rename/delete, suggestions, Enter/Shift+Enter, progress, errors, Markdown tables/code) | Done | Browser check on live conversations |
+| Uses the configured provider (claude-cli / Anthropic / mock) through the existing agent runner; context across follow-ups | Done (live) | Live claude-cli · claude-opus-5-5: investigation of AQA-41 (3 read tools + failure screenshot), follow-up "go with step 2" (2 searches) |
+| Controlled tool registry: 13 read, 11 write tools, validated input, named-actor check for writes, audit | Done | Integration A1–A4 (registry has no shell/SQL/file/code tool; unknown tools refused) |
+| Writes only proposed; run on explicit confirmation as the confirming user, with QA edits re-validated; never twice; reject runs nothing | Done | Integration A2 (edited test case created as draft, audited), A3 (no name / invalid edit / read / rejected → nothing runs); live: proposal #15 (edit AQA-13) reviewed and rejected, AQA-13 unchanged |
+| Test case creation with duplicate check; bug drafts (from result or described) with similar-bug search; automation generation/promotion; script-fix acceptance; UAT runs | Done (mocked) | A1 (bug draft proposal), A2 (test case), A3 (automation proposal); live: Claude found existing coverage (AQA-13) and the already-reported bug (26893) instead of duplicating |
+| Results shown from the server (ids, statuses, approval still required, Azure links), not the model's claim | Done | A2 (result fields); result cards per tool |
+| Conversation persistence with related story / test case / run / Azure ids; restart recovery; secrets redacted | Done | A1 (refs), A4 (PAT redacted), A5 (interrupted reply marked failed) |
+| Streaming | Not done | Providers return structured output; step progress is shown instead |
+
 ## Test results
 
-`npm test` — **78 passed, 0 failed** (Vitest, 2026-12-16). `npm run typecheck` — clean. `npm run build` — server and web build.
+`npm test` — **90 passed, 0 failed** (Vitest, 2026-12-20). Server and web typecheck clean.
+
+- AI QA Assistant: 5 integration tests A1–A5 (**mocked** provider = rule-based assistant, labelled; fake Azure DevOps). Live checks with claude-cli are listed in Phase 12.
+- Bugs from results: 13b (draft, edit, gated publish, parent link, evidence choice, severity mapping); unit tests for one-action repro steps and severity mapping.
 
 - AI analysis review queue: 1 unit test (priority rule) and 6 integration tests R1–R6 (**mocked**: Pending default and priority order, individual approve/dismiss with stale-version and already-reviewed refusal, bulk selected with partial failure and duplicate replay, dismiss-all under filters with scope-change refusal, filters/sorting, audit history, reopen, dashboard counts, no deletions).
 - Execution history: 7 unit tests (repeated executions, fail→pass, time-outs, Blocked/Not Run vs last valid, exclusions and revocation, run status, automation ids) and 5 integration tests H1–H5 (**mocked** runs through the real REST API and a fake Playwright CLI with controllable outcomes).
@@ -105,13 +135,15 @@ Design: [docs/AI_ANALYSIS_REVIEW.md](docs/AI_ANALYSIS_REVIEW.md). Migration `000
 3. trace.zip files with screencast frames are large (≈25 MB per failed attempt on UAT) and contain session cookies/headers; access is limited to the platform; retention removes them after 90 days.
 4. Video is not sent to the AI (models do not take video); the trace screencast frame at the failure is used instead.
 5. A real flaky (fail→pass) run has not occurred yet; that path is verified with mocks only.
-6. Azure DevOps publishing (test cases, automation association, test runs, bugs) is verified only against the fake; first live use should target a test plan you can clean up.
+6. Azure DevOps publishing of test cases, automation association and test runs is verified only against the fake. Bug reporting is live (bug draft #1 → Azure DevOps bug 26893, 2026-12-18).
 7. Results publishing supports one test plan per execution; executions run one at a time on the server machine.
 8. Claude CLI token usage reporting is incomplete (cached input not counted).
 9. QA leads: `QA_LEADS=Suvi Dison` (set 2026-12-16). Only QA leads can exclude/restore results and merge identities. Exclusions have not been used on live data yet.
 10. Execution history is computed in memory from all records (fine for thousands of records; for very large histories move the views to SQL window queries).
 11. Recorded Manual / CI/CD runs carry results only (no evidence import yet).
 12. Windows: stopping `npm run dev` can leave child processes holding ports 4100/5173 — stop them by PID (see TROUBLESHOOTING).
+13. AI QA Assistant: no token streaming; replies take one to four model calls (minutes with the CLI). Coverage checks are word-similarity based (Claude also reads the story's test cases). It cannot edit Azure DevOps bugs after reporting or edit script code directly.
+14. UAT allows one session per user: a manual login with the automation account during a run signs the run out.
 
 ## Remaining requirements
 
@@ -119,4 +151,4 @@ Design: [docs/AI_ANALYSIS_REVIEW.md](docs/AI_ANALYSIS_REVIEW.md). Migration `000
 2. First live Azure DevOps publish in a disposable test plan.
 3. SSO before exposing the platform beyond this machine.
 4. Optional: add `@TID:` tags / `test-id` annotations to pack tests not generated by the platform, so renames never split their history.
-5. Git: the platform folder is not a repository; nothing has been committed (in either repository).
+5. Git: committed up to the user manual (1abd159); everything since 2026-12-17 is uncommitted in the platform and (login changes) in the regression pack.

@@ -7,6 +7,12 @@ import fastifyStatic from '@fastify/static';
 import { z, ZodError } from 'zod';
 import {
   BugEditInput,
+  BugFromResultInput,
+  ConversationInput,
+  AssistantMessageInput,
+  ActionConfirmInput,
+  ActionRejectInput,
+  BugPublishInput,
   BulkApproveInput,
   ExecutionApproveInput,
   ExecutionBulkInput,
@@ -38,6 +44,7 @@ import { integrationStatus } from './services/status.js';
 import { ResultService } from './services/results.js';
 import { RetentionService } from './services/retention.js';
 import { HistoryService, type HistoryFilters } from './services/history.js';
+import { AssistantService } from './assistant/service.js';
 import { AiProviderError } from './ai/provider.js';
 import { redact } from './security/redact.js';
 
@@ -51,6 +58,7 @@ export interface Services {
   results: ResultService;
   retention: RetentionService;
   history: HistoryService;
+  assistant: AssistantService;
 }
 
 export function createServices(ctx: AppContext): Services {
@@ -67,7 +75,9 @@ export function createServices(ctx: AppContext): Services {
   executions.setFinishedHook(async (id) => {
     await failures.analyzeExecution(id, 'system');
   });
-  return { stories, cases, automation, executions, failures, reports, results, retention, history };
+  const services = { stories, cases, automation, executions, failures, reports, results, retention, history } as Services;
+  services.assistant = new AssistantService(ctx, services);
+  return services;
 }
 
 const ACTOR_RE = /^[\p{L}\p{N} ._@'-]{2,60}$/u;
@@ -247,6 +257,7 @@ export async function buildApp(ctx: AppContext, services = createServices(ctx)):
     }
     return { status, catalog };
   });
+  app.get('/api/automation/accepted-fixes', async (req) => automation.acceptedFixStatus(Number((req.query as any).storyId) || undefined));
   app.get('/api/automation/scripts', async (req) => automation.list(Number((req.query as any).storyId) || undefined));
   app.get('/api/automation/scripts/:id', async (req) => {
     const row = automation.get(parse(IdParam, req.params).id);
@@ -402,9 +413,30 @@ export async function buildApp(ctx: AppContext, services = createServices(ctx)):
   app.post('/api/bugs/:id/approve', async (req) => failures.approveBug(parse(IdParam, req.params).id, actorOf(req, true)));
   app.post('/api/bugs/:id/reject', async (req) => failures.rejectBug(parse(IdParam, req.params).id, actorOf(req, true), parse(ReviewActionInput, req.body).comment));
   app.post('/api/bugs/:id/publish', async (req) => {
-    parse(z.object({ confirm: z.literal(true) }), req.body);
-    return failures.publishBug(parse(IdParam, req.params).id, actorOf(req, true));
+    const b = parse(BugPublishInput, req.body);
+    return failures.publishBug(parse(IdParam, req.params).id, actorOf(req, true), b.attachmentIds);
   });
+  app.get('/api/azure/bug-fields', async () => failures.bugFieldOptions());
+  app.get('/api/results/:id/bug', async (req) => failures.bugProposal(parse(IdParam, req.params).id, Number((req.query as any).failedStep) || undefined));
+  app.post('/api/results/:id/bug', async (req) => failures.saveBugFromResult(parse(IdParam, req.params).id, parse(BugFromResultInput, req.body), actorOf(req, true)));
+
+  // ------------------------------------------------------------ AI QA Assistant
+  const assistant = services.assistant;
+  app.get('/api/assistant/tools', async () => assistant.tools());
+  app.get('/api/assistant/conversations', async () => assistant.list());
+  app.post('/api/assistant/conversations', async (req) => assistant.create(actorOf(req, true), parse(ConversationInput, req.body ?? {}).title));
+  app.get('/api/assistant/conversations/:id', async (req) => assistant.get(parse(IdParam, req.params).id));
+  app.patch('/api/assistant/conversations/:id', async (req) => assistant.rename(parse(IdParam, req.params).id, parse(ConversationInput.required(), req.body).title, actorOf(req, true)));
+  app.delete('/api/assistant/conversations/:id', async (req) => assistant.remove(parse(IdParam, req.params).id, actorOf(req, true)));
+  app.post('/api/assistant/conversations/:id/messages', async (req, reply) => {
+    const r = assistant.send(parse(IdParam, req.params).id, parse(AssistantMessageInput, req.body).text, actorOf(req, true));
+    return reply.code(202).send(r);
+  });
+  app.post('/api/assistant/actions/:id/confirm', async (req) => {
+    const b = parse(ActionConfirmInput, req.body);
+    return assistant.confirm(parse(IdParam, req.params).id, actorOf(req, true), b.input);
+  });
+  app.post('/api/assistant/actions/:id/reject', async (req) => assistant.reject(parse(IdParam, req.params).id, actorOf(req, true), parse(ActionRejectInput, req.body ?? {}).reason));
 
   // ------------------------------------------------------------ reports
   app.get('/api/reports', async () => ({ files: reports.listReports(), stories: reports.storiesWithActivity() }));

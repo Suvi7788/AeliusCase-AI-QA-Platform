@@ -5,6 +5,7 @@ import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { IconDownload, IconExternalLink, IconGitCompare, IconGitMerge } from '@tabler/icons-react';
 import { get, notifyError, notifyOk, post, withToken } from '../api';
 import { CategoryBadge, ExecBadge, Section, fmtDate } from '../components/common';
+import { EvidenceVideo } from './ResultDetails';
 import { ExcludedBadge, ExclusionControl, ResolvedNote, usePermissions } from '../components/history';
 
 const fileUrl = (id: number, download = false) => withToken(`/api/attachments/${id}${download ? '?download=1' : ''}`);
@@ -196,7 +197,7 @@ function CompareView({ a, b, onClose }: { a: number; b: number; onClose: () => v
           {d.analysis ? <><CategoryBadge category={d.analysis.category} /><Text size="xs" mt={4}>{d.analysis.rootCause}</Text></> : <Text size="xs" c="dimmed">none</Text>}
         </div>
         {shot && <a href={fileUrl(shot.id)} target="_blank" rel="noreferrer"><img src={fileUrl(shot.id)} alt={shot.name} style={{ width: '100%', maxHeight: 260, objectFit: 'contain', objectPosition: 'top', border: '1px solid var(--mantine-color-gray-3)', borderRadius: 4 }} /></a>}
-        {video && <video controls preload="metadata" src={fileUrl(video.id)} style={{ width: '100%', background: '#000', borderRadius: 4 }} />}
+        {video && <EvidenceVideo src={fileUrl(video.id)} />}
       </Stack>
     );
   };

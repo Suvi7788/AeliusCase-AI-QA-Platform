@@ -2,7 +2,8 @@ import { Alert, Anchor, Badge, Button, Code, Group, List, Modal, NumberInput, Pa
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { FAILURE_CATEGORIES, SEVERITIES, type BugDto } from '@aqa/shared';
+import { FAILURE_CATEGORIES, type BugDto } from '@aqa/shared';
+import { toAllowed, useBugFields } from '../components/BugFromResult';
 import { get, post, patch, notifyError, notifyOk } from '../api';
 import { MockBadge, fmtDate } from '../components/common';
 import { AnalysisQueue } from './AnalysisQueue';
@@ -117,6 +118,7 @@ function AiLog() {
 
 function BugEditor({ bug, onClose, onSaved }: { bug: BugDto | null; onClose: () => void; onSaved: () => void }) {
   const [f, setF] = useState<BugDto | null>(bug);
+  const fields = useBugFields();
   if (bug && (!f || f.id !== bug.id)) setF(bug);
   if (!bug || !f) return null;
   return (
@@ -127,7 +129,7 @@ function BugEditor({ bug, onClose, onSaved }: { bug: BugDto | null; onClose: () 
         <Textarea label="Expected result" autosize minRows={2} value={f.expectedResult} onChange={(e) => setF({ ...f, expectedResult: e.currentTarget.value })} />
         <Textarea label="Actual result" autosize minRows={2} value={f.actualResult} onChange={(e) => setF({ ...f, actualResult: e.currentTarget.value })} />
         <Group grow>
-          <Select label="Severity" data={[...SEVERITIES]} value={f.severity} onChange={(v) => v && setF({ ...f, severity: v as any })} />
+          <Select label="Severity" data={fields.data?.severity ?? [f.severity]} value={toAllowed(f.severity, fields.data?.severity)} onChange={(v) => v && setF({ ...f, severity: v as any })} />
           <NumberInput label="Priority" min={1} max={4} value={f.priority} onChange={(v) => setF({ ...f, priority: Number(v) || 2 })} />
         </Group>
         <Group justify="flex-end">

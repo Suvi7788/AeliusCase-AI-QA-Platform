@@ -5,6 +5,7 @@ import { IconFilterOff, IconInfoCircle } from '@tabler/icons-react';
 import { REPORT_OUTCOMES, EXECUTION_TYPES, FAILURE_CATEGORIES, BROAD_FAILURE_CLASSES } from '@aqa/shared';
 import { get } from '../api';
 import { CategoryBadge, ExecBadge, fmtDate } from '../components/common';
+import { StorySelect } from '../components/StorySelect';
 import { ExcludedBadge, ResolvedNote, RunStatusBadge, runLabel } from '../components/history';
 
 const VIEWS = ['latest', 'executions', 'runs'] as const;
@@ -73,7 +74,7 @@ export function ResultsPage() {
           <TextInput label="Test run ID" placeholder="RUN-000055" w={130} value={params.get('runId') ?? ''} onChange={(e) => set('runId', e.currentTarget.value)} />
           <Select label="Execution type" w={140} clearable data={[...EXECUTION_TYPES]} value={params.get('executionType')} onChange={(v) => set('executionType', v)} />
           <TextInput label="Environment" w={110} value={params.get('environment') ?? ''} onChange={(e) => set('environment', e.currentTarget.value)} />
-          <NumberInput label="User story" w={115} hideControls value={num('storyId')} onChange={(v) => set('storyId', v || null)} />
+          <StorySelect label="User story" w={240} value={num('storyId')} onChange={(v) => set('storyId', v)} />
           <NumberInput label="Test suite (Azure)" w={140} hideControls value={num('suiteId')} onChange={(v) => set('suiteId', v || null)} />
           <NumberInput label="Test case (AQA-)" w={130} hideControls value={num('testCaseId')} onChange={(v) => set('testCaseId', v || null)} />
           {view === 'executions' && (

@@ -1,5 +1,5 @@
 import { and, desc, eq, isNull, inArray } from 'drizzle-orm';
-import type { ExistingTestCase, ImpactAnalysis, UserStory } from '@aqa/shared';
+import type { ExistingTestCase, GeneratedTestCase, ImpactAnalysis, UserStory } from '@aqa/shared';
 import type { AppContext } from '../context.js';
 import { requireAdo } from '../context.js';
 import { schema } from '../db/client.js';
@@ -247,6 +247,74 @@ export class StoryService {
       ...this.detail(storyId),
       generation: { batch, createdIds: created, reusedExisting: res.output.reusedExisting, notGenerated: res.output.notGenerated, provider: res.provider, isMock: res.isMock },
     };
+  }
+
+  /**
+   * Existing coverage of a story for duplicate checks: its non-rejected test cases (with steps), the automated specs of
+   * the regression pack, and the Azure DevOps test cases already linked to it.
+   */
+  coverageContext(storyId: number) {
+    const { existing } = this.getStory(storyId);
+    const catalog = this.catalogOrNull();
+    const automatedDocs = (catalog?.specs ?? []).flatMap((s) => s.tests.map((t) => ({ ref: `${s.file} › ${t.title}`, title: t.title, body: s.describes.join(' ') })));
+    const priorRows = this.ctx.db.select().from(testCases).where(and(eq(testCases.storyId, storyId), isNull(testCases.deletedAt))).all().filter((r) => r.reviewStatus !== 'rejected');
+    const priorSteps = priorRows.length ? this.ctx.db.select().from(testSteps).where(inArray(testSteps.testCaseId, priorRows.map((r) => r.id))).all() : [];
+    const prior: PriorCase[] = priorRows.map((r) => ({
+      ref: `AQA-${r.id}`,
+      title: r.title,
+      steps: priorSteps.filter((s) => s.testCaseId === r.id).sort((a, b) => a.stepNo - b.stepNo).map((s) => ({ action: s.action, expected: s.expected })),
+    }));
+    return { existing, automatedDocs, prior };
+  }
+
+  /** How a proposed test case compares with the story's existing coverage (duplicate / similar / new), without saving it. */
+  checkDuplicate(storyId: number, g: GeneratedTestCase) {
+    const { existing, automatedDocs, prior } = this.coverageContext(storyId);
+    return detectDuplicates([g], existing, automatedDocs, prior)[0]!;
+  }
+
+  /**
+   * Saves ONE test case (e.g. proposed by the AI QA Assistant and confirmed by QA) as a DRAFT: it still needs approval
+   * in Test Case Management like every generated case. Duplicates of existing coverage are flagged, not blocked.
+   */
+  createTestCase(storyId: number, g: GeneratedTestCase, actor: string, origin: 'assistant' | 'manual' = 'assistant') {
+    this.getStory(storyId); // must exist
+    const d = this.checkDuplicate(storyId, g);
+    const latest = this.latestAnalysis(storyId);
+    const id = this.ctx.db.transaction((tx) => {
+      const row = tx
+        .insert(testCases)
+        .values({
+          storyId,
+          analysisId: latest?.id ?? null,
+          generationBatch: `${origin}-${Date.now()}`,
+          origin,
+          title: g.title,
+          description: g.description,
+          preconditions: g.preconditions,
+          testData: g.testData,
+          priority: g.priority,
+          testType: g.testType,
+          module: g.module,
+          caseType: g.caseType,
+          automationFeasibility: g.automationFeasibility,
+          feasibilityReason: g.feasibilityReason,
+          automationStatus: g.automationFeasibility === 'Not Feasible' ? 'Not Automated' : 'Planned',
+          reviewStatus: 'draft',
+          coversCriteria: g.coversCriteria,
+          duplicateStatus: d.status,
+          duplicateOf: d.matchedRef,
+          duplicateReason: d.reason,
+          similarity: d.score,
+          contentHash: hashContent(g.title, g.steps),
+        })
+        .returning({ id: testCases.id })
+        .get();
+      tx.insert(testSteps).values(g.steps.map((s, n) => ({ testCaseId: row.id, stepNo: n + 1, action: s.action, expected: s.expected }))).run();
+      return row.id;
+    });
+    this.ctx.audit.record(actor, 'testcase.create', 'test_case', id, { storyId, origin, duplicateStatus: d.status, duplicateOf: d.matchedRef });
+    return { id, duplicate: d };
   }
 
   listStories() {

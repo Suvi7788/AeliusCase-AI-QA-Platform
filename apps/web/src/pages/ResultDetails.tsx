@@ -22,11 +22,12 @@ import {
 } from '@mantine/core';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useParams } from 'react-router-dom';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { IconAlertTriangle, IconCheck, IconDownload, IconExternalLink, IconPlayerPlay, IconPhoto, IconTimeline, IconX } from '@tabler/icons-react';
 import { get, post, notifyError, notifyOk, withToken } from '../api';
 import { ExcludedBadge, ExclusionControl } from '../components/history';
 import { CategoryBadge, ExecBadge, MockBadge, Section, fmtDate } from '../components/common';
+import { BugFromResultButton } from '../components/BugFromResult';
 
 type Att = { id: number; kind: string; name: string; size: number; contentType: string | null; file: string; path: string; deletedAt: string | null; available: boolean };
 type Attempt = {
@@ -89,6 +90,16 @@ export function ResultDetailsPage() {
           <Title order={2}>{s.testCaseId ? `AQA-${s.testCaseId} ` : ''}{s.testCaseTitle ?? s.title}</Title>
         </div>
         <Group>
+          {s.status === 'Failed' && (
+            <BugFromResultButton
+              resultId={s.resultId}
+              adoTestCaseId={s.adoTestCaseId ?? null}
+              failedStep={(() => {
+                const last = attempts[attempts.length - 1];
+                return last && d.testCase?.steps?.length ? failedStepOf(last, d.testCase.steps.length, d.analysis, true).index : null;
+              })()}
+            />
+          )}
           <ExecBadge status={d.record.outcome} />
           <ExcludedBadge e={d.record.excluded} />
           {s.flaky && (
@@ -140,7 +151,7 @@ export function ResultDetailsPage() {
         </Tabs.List>
         {attempts.map((a) => (
           <Tabs.Panel key={a.attemptNo} value={String(a.attemptNo)} pt="md">
-            <AttemptView a={a} traceViewer={tv.data?.available ? tv.data.path : null} testCase={d.testCase} />
+            <AttemptView a={a} traceViewer={tv.data?.available ? tv.data.path : null} testCase={d.testCase} analysis={d.analysis} isLast={a.attemptNo === attempts[attempts.length - 1]?.attemptNo} />
           </Tabs.Panel>
         ))}
       </Tabs>
@@ -227,7 +238,172 @@ function AnalysisPanel({ a, busy, onReanalyse }: { a: any; busy: boolean; onRean
   );
 }
 
-function AttemptView({ a, traceViewer, testCase }: { a: Attempt; traceViewer: string | null; testCase: any }) {
+/**
+ * Playwright recordings start on a blank (white) page for a few seconds while the browser opens and the app loads,
+ * so the first frame, which the player shows as its preview, looks empty. This finds the first frame with content,
+ * uses it as the preview image and offers to skip the blank start. The recording itself is unchanged (plays from 0:00).
+ */
+export function EvidenceVideo({ src }: { src: string }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const [poster, setPoster] = useState<string | undefined>();
+  const [contentAt, setContentAt] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    // Scan a hidden copy: seeking the visible player would hide its preview image (HTML "show poster" flag).
+    const el = document.createElement('video');
+    el.muted = true;
+    el.preload = 'auto';
+    el.src = src;
+    let cancelled = false;
+    const seek = (t: number) => new Promise<void>((resolve) => {
+      const done = () => { el.removeEventListener('seeked', done); resolve(); };
+      el.addEventListener('seeked', done);
+      el.currentTime = t;
+    });
+    const blank = (canvas: HTMLCanvasElement) => {
+      const g = canvas.getContext('2d', { willReadFrequently: true })!;
+      g.drawImage(el, 0, 0, canvas.width, canvas.height);
+      const d = g.getImageData(0, 0, canvas.width, canvas.height).data;
+      let plain = 0;
+      for (let i = 0; i < d.length; i += 4) if (Math.abs(d[i]! - 255) + Math.abs(d[i + 1]! - 255) + Math.abs(d[i + 2]! - 255) < 30 || d[i]! + d[i + 1]! + d[i + 2]! < 30) plain++;
+      return plain / (d.length / 4) > 0.9; // >90% plain white or black: nothing loaded yet
+    };
+    const scan = async () => {
+      try {
+        const probe = Object.assign(document.createElement('canvas'), { width: 64, height: 36 });
+        if (!blank(probe)) return; // first frame already shows the app
+        for (const t of [1, 2, 3, 5, 8, 12, 20, 30]) {
+          if (cancelled || !Number.isFinite(el.duration) || t >= el.duration) return;
+          await seek(t);
+          if (cancelled) return;
+          if (!blank(probe)) {
+            const full = Object.assign(document.createElement('canvas'), { width: el.videoWidth, height: el.videoHeight });
+            full.getContext('2d')!.drawImage(el, 0, 0);
+            setPoster(full.toDataURL('image/jpeg', 0.8));
+            setContentAt(t);
+            return;
+          }
+        }
+      } catch {
+        /* preview is a convenience only; the player still works */
+      }
+    };
+    el.addEventListener('loadeddata', () => void scan(), { once: true });
+    return () => {
+      cancelled = true;
+      el.removeAttribute('src');
+      el.load();
+    };
+  }, [src]);
+  return (
+    <Stack gap={4}>
+      <video
+        ref={ref}
+        controls
+        preload="metadata"
+        src={src}
+        poster={poster}
+        onError={() => setFailed(true)}
+        style={{ width: '100%', maxWidth: 960, background: '#000', borderRadius: 6, border: '1px solid var(--mantine-color-gray-4)' }}
+        data-testid="evidence-video"
+      />
+      {failed && <Text size="xs" c="red">This browser could not play the recording. Use Download video and open it in a player that supports WebM (e.g. Chrome, VLC).</Text>}
+      {contentAt !== null && (
+        <Group gap="xs">
+          <Text size="xs" c="dimmed">The first {contentAt}s show a blank page while the browser opens and the app loads.</Text>
+          <Button size="compact-xs" variant="light" onClick={() => { const el = ref.current; if (el) { el.currentTime = contentAt; void el.play(); } }}>
+            Skip blank start ({contentAt}s)
+          </Button>
+        </Group>
+      )}
+    </Stack>
+  );
+}
+
+type StepState = 'passed' | 'failed' | 'not_run' | 'unknown';
+
+/**
+ * Which test case step failed in this attempt, and how we know:
+ * 1. exact: the script marks steps with test.step('Step N: …') (generated scripts do so from now on); the step whose
+ *    marker recorded the error failed, steps whose markers finished passed, and later steps did not run.
+ * 2. AI: otherwise the step number the AI failure analysis names for this attempt ("3. …" / "Step 3 …").
+ * Without either, steps are listed without a highlight rather than guessed.
+ */
+function failedStepOf(a: Attempt, stepCount: number, analysis: any, isLast: boolean): { index: number | null; source: 'markers' | 'ai' | null; passedMarkers: Set<number> } {
+  const markers = (a.timeline ?? []).filter((t) => t.category === 'test.step').map((t) => ({ n: Number(/^\s*step\s*(\d+)\b/i.exec(t.title)?.[1]), error: t.error })).filter((m) => m.n >= 1 && m.n <= stepCount);
+  const passedMarkers = new Set(markers.filter((m) => !m.error).map((m) => m.n));
+  if (a.status !== 'Failed') return { index: null, source: markers.length ? 'markers' : null, passedMarkers };
+  const failedMarker = markers.find((m) => m.error);
+  if (failedMarker) return { index: failedMarker.n, source: 'markers', passedMarkers };
+  const det = analysis?.details;
+  const forThis = det && (det.attemptNo ? det.attemptNo === a.attemptNo : isLast);
+  const text: string = forThis ? String(det.failedStep ?? '') : '';
+  const n = Number(/^\s*(\d+)\s*[.):-]/.exec(text)?.[1] ?? /\bstep\s*(\d+)\b/i.exec(text)?.[1]);
+  if (n >= 1 && n <= stepCount) return { index: n, source: 'ai', passedMarkers };
+  return { index: null, source: null, passedMarkers };
+}
+
+/** The test case steps this attempt followed, the failed one in red (same box style as Expected / Actual). */
+function StepsFollowed({ a, steps, analysis, isLast }: { a: Attempt; steps: { action: string; expected: string }[]; analysis?: any; isLast: boolean }) {
+  const { index, source, passedMarkers } = failedStepOf(a, steps.length, analysis, isLast);
+  const failed = a.status === 'Failed';
+  const state = (n: number): StepState =>
+    !failed ? (a.status === 'Passed' ? 'passed' : 'unknown')
+    : index === null ? (passedMarkers.has(n) ? 'passed' : 'unknown')
+    : n < index ? 'passed' : n === index ? 'failed' : 'not_run';
+  const firstLine = (a.errorMessage ?? '').split('\n').find((l) => l.trim()) ?? '';
+  return (
+    <Paper withBorder p="xs">
+      <Group justify="space-between" mb={6}>
+        <Text size="xs" c="dimmed" fw={600}>STEPS FOLLOWED</Text>
+        <Text size="xs" c="dimmed">
+          {!failed
+            ? a.status === 'Passed' ? 'All steps passed.' : ''
+            : index === null
+              ? 'The failing step could not be matched to a test case step; see the error and timeline below.'
+              : source === 'markers'
+                ? `Step ${index} failed (from the script's step markers).`
+                : `Step ${index} failed, as identified by the AI failure analysis.`}
+        </Text>
+      </Group>
+      <Stack gap={6}>
+        {steps.map((st, i) => {
+          const n = i + 1;
+          const s = state(n);
+          const red = s === 'failed';
+          return (
+            <Paper
+              key={n}
+              p={6}
+              radius="sm"
+              data-step-state={s}
+              style={{
+                background: red ? 'var(--mantine-color-red-0)' : undefined,
+                border: `1px solid ${red ? 'var(--mantine-color-red-6)' : 'var(--mantine-color-gray-2)'}`,
+                opacity: s === 'not_run' ? 0.6 : 1,
+              }}
+            >
+              <Group gap="xs" wrap="nowrap" align="flex-start">
+                <Badge size="sm" circle color={red ? 'red' : s === 'passed' ? 'teal' : 'gray'} variant={s === 'passed' || red ? 'filled' : 'light'}>{n}</Badge>
+                <div style={{ flex: 1 }}>
+                  <Group gap={6}>
+                    <Text size="sm" fw={red ? 700 : 500} c={red ? 'red.8' : undefined}>{st.action}</Text>
+                    {red && <Badge size="xs" color="red">Failed here</Badge>}
+                    {s === 'not_run' && <Badge size="xs" color="gray" variant="light">Not run</Badge>}
+                  </Group>
+                  <Text size="xs" c={red ? 'red.8' : 'dimmed'}>Expected: {st.expected}</Text>
+                  {red && firstLine && <Text size="xs" c="red.8" mt={2} style={{ wordBreak: 'break-word' }}>Actual: {firstLine.slice(0, 400)}</Text>}
+                </div>
+              </Group>
+            </Paper>
+          );
+        })}
+      </Stack>
+    </Paper>
+  );
+}
+
+function AttemptView({ a, traceViewer, testCase, analysis, isLast }: { a: Attempt; traceViewer: string | null; testCase: any; analysis?: any; isLast?: boolean }) {
   const [zoom, setZoom] = useState<Att | null>(null);
   const shots = a.attachments.filter((x) => x.kind === 'screenshot');
   const videos = a.attachments.filter((x) => x.kind === 'video');
@@ -243,6 +419,8 @@ function AttemptView({ a, traceViewer, testCase }: { a: Attempt; traceViewer: st
       <Text size="sm" c="dimmed">
         Attempt {a.attemptNo} · {a.rawStatus ?? a.status} · started {fmtDate(a.startedAt)} · {secs(a.durationMs)}{a.errorLocation ? ` · failed at ${a.errorLocation}` : ''}
       </Text>
+
+      {testCase?.steps?.length > 0 && <StepsFollowed a={a} steps={testCase.steps} analysis={analysis} isLast={Boolean(isLast)} />}
 
       <Section title={<Group gap={6}><IconPhoto size={16} /> Evidence gallery</Group>}>
         {!a.attachments.length && <Text size="sm" c="dimmed">No evidence files were captured for this attempt (the retention policy for passed tests may apply).</Text>}
@@ -267,7 +445,7 @@ function AttemptView({ a, traceViewer, testCase }: { a: Attempt; traceViewer: st
               <Stack key={v.id} gap={4} mb="md">
                 {v.available ? (
                   // Real Playwright recording of this attempt (WebM), streamed with byte ranges for seeking.
-                  <video controls preload="metadata" src={fileUrl(v.id)} style={{ width: '100%', maxWidth: 960, background: '#000', borderRadius: 6 }} data-testid="evidence-video" />
+                  <EvidenceVideo src={fileUrl(v.id)} />
                 ) : (
                   <Text size="sm" c="dimmed">Recording removed by retention ({fmtDate(v.deletedAt)}).</Text>
                 )}

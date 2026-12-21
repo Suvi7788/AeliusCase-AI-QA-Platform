@@ -36,6 +36,13 @@
       "when": 1797482519156,
       "tag": "0004_analysis_review",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797783580467,
+      "tag": "0005_assistant_chat",
+      "breakpoints": true
     }
   ]
 }

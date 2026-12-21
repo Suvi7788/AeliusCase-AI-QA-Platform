@@ -6,6 +6,8 @@ import { IconCheck, IconFilterOff, IconHistory, IconRotate, IconX } from '@table
 import { ANALYSIS_PRIORITIES, BROAD_FAILURE_CLASSES, FAILURE_CATEGORIES } from '@aqa/shared';
 import { get, notifyError, notifyOk, post } from '../api';
 import { CategoryBadge, ExecBadge, MockBadge, Section, fmtDate } from '../components/common';
+import { StorySelect } from '../components/StorySelect';
+import { FixStatusNote, useAcceptedFixes, type AcceptedFix } from '../components/fixes';
 import { usePermissions } from '../components/history';
 
 const FILTER_KEYS = ['from', 'to', 'storyId', 'testCaseId', 'runId', 'category', 'priority', 'reviewedBy', 'q'] as const;
@@ -56,7 +58,9 @@ export function AnalysisQueue() {
     setSelected(new Map());
   };
   const activeFilters = FILTER_KEYS.filter((k) => params.get(k)).length;
-  const refresh = () => ['failures', 'failure-counts', 'dashboard', 'bugs', 'analysis-reviews'].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+  const refresh = () => ['failures', 'failure-counts', 'dashboard', 'bugs', 'analysis-reviews', 'accepted-fixes'].forEach((k) => qc.invalidateQueries({ queryKey: [k] }));
+  const fixes = useAcceptedFixes();
+  const fixById = new Map((fixes.data ?? []).map((x) => [x.analysisId, x]));
   const toggle = (x: any) => {
     const next = new Map(selected);
     if (next.has(x.id)) next.delete(x.id);
@@ -76,7 +80,13 @@ export function AnalysisQueue() {
       if (confirm.kind === 'single') {
         const it = confirm.ids![0]!;
         const r = await post(`/api/failures/${it.id}/review`, { decision: confirm.action, comment: comment.trim() || undefined, expectedVersion: it.version });
-        notifyOk(r.bugId ? `Analysis #${it.id} approved; bug draft #${r.bugId} created (not published)` : `Analysis #${it.id} ${r.reviewStatus}`);
+        notifyOk(
+          r.bugId
+            ? `Analysis #${it.id} approved; bug draft #${r.bugId} created (not published)`
+            : confirm.action === 'accept_fix'
+              ? `Script fix accepted (analysis #${it.id}). It is now an item in Automation Management › Script fixes, where you regenerate, promote and rerun it.`
+              : `Analysis #${it.id} ${r.reviewStatus}`,
+        );
         setOutcome(null);
       } else {
         const body: any = { confirm: true, requestKey: confirm.requestKey, action: confirm.action, comment: comment.trim() || undefined };
@@ -130,7 +140,7 @@ export function AnalysisQueue() {
         <Group align="flex-end" gap="xs">
           <TextInput label="From" type="date" w={145} value={params.get('from') ?? ''} onChange={(e) => set('from', e.currentTarget.value)} />
           <TextInput label="To" type="date" w={145} value={params.get('to') ?? ''} onChange={(e) => set('to', e.currentTarget.value)} />
-          <NumberInput label="User story" w={110} hideControls value={params.get('storyId') ? Number(params.get('storyId')) : ''} onChange={(v) => set('storyId', v || null)} />
+          <StorySelect label="User story" w={240} value={params.get('storyId') ? Number(params.get('storyId')) : ''} onChange={(v) => set('storyId', v)} />
           <NumberInput label="Test case (AQA-)" w={125} hideControls value={params.get('testCaseId') ? Number(params.get('testCaseId')) : ''} onChange={(v) => set('testCaseId', v || null)} />
           <TextInput label="Test run ID" placeholder="RUN-000040" w={120} value={params.get('runId') ?? ''} onChange={(e) => set('runId', e.currentTarget.value)} />
           <Select label="AI classification" w={210} clearable data={[{ group: 'Classification', items: [...BROAD_FAILURE_CLASSES] }, { group: 'Category', items: [...FAILURE_CATEGORIES] }]} value={params.get('category')} onChange={(v) => set('category', v)} />
@@ -183,7 +193,7 @@ export function AnalysisQueue() {
       <Text size="sm" c="dimmed">{list.isLoading ? 'Loading…' : `${rows.length} analys${rows.length === 1 ? 'is' : 'es'}`}</Text>
       <Stack>
         {rows.map((f) => (
-          <AnalysisCard key={f.id} f={f} selected={selected.has(f.id)} onToggle={() => toggle(f)} canReopen={Boolean(perms.data?.canManage)} onAction={(action) => open({ kind: 'single', action, count: 1, ids: [{ id: f.id, version: f.reviewVersion }] })} onReopened={refresh} />
+          <AnalysisCard key={f.id} f={f} fixStatus={fixById.get(f.id)} fixLoaded={Boolean(fixes.data)} selected={selected.has(f.id)} onToggle={() => toggle(f)} canReopen={Boolean(perms.data?.canManage)} onAction={(action) => open({ kind: 'single', action, count: 1, ids: [{ id: f.id, version: f.reviewVersion }] })} onReopened={refresh} />
         ))}
         {list.data && !rows.length && <Alert>{status === 'pending' ? 'No pending analyses in this scope. Failed tests are analysed automatically after each execution.' : 'No analyses in this view.'}</Alert>}
       </Stack>
@@ -198,7 +208,9 @@ export function AnalysisQueue() {
                   ? `This ${confirm.action === 'approve' ? 'approves' : 'dismisses'} the ${confirm.count} selected analyses. Any that are no longer Pending, or that someone changed meanwhile, are skipped and listed.`
                   : confirm.action === 'confirm_defect'
                     ? 'Approves the analysis as an application defect and creates a bug DRAFT. Nothing is sent to Azure DevOps until the draft is approved and published.'
-                    : `This ${confirm.action === 'dismiss' ? 'dismisses' : 'approves'} the analysis.`}
+                    : confirm.action === 'accept_fix'
+                      ? 'Approves the analysis and accepts its proposed script correction. The script is not changed now: the fix is applied the next time the script is regenerated with UAT feedback (Automation Management › Review › Regenerate with UAT feedback), as long as this is still the latest failure of the test. The new version is staged and still needs your approval before promotion.'
+                      : `This ${confirm.action === 'dismiss' ? 'dismisses' : 'approves'} the analysis.`}
             </Text>
             <Text size="xs" c="dimmed">The review status changes; the AI classification, analysis, execution result and evidence are kept. The action is recorded with your name.</Text>
             <Textarea label={confirm.action === 'confirm_defect' ? 'Verification note (how was it reproduced?)' : 'Comment (optional)'} minRows={2} value={comment} onChange={(e) => setComment(e.currentTarget.value)} />
@@ -215,7 +227,7 @@ export function AnalysisQueue() {
   );
 }
 
-function AnalysisCard({ f, selected, onToggle, onAction, canReopen, onReopened }: { f: any; selected: boolean; onToggle: () => void; onAction: (a: Pending['action']) => void; canReopen: boolean; onReopened: () => void }) {
+function AnalysisCard({ f, fixStatus, fixLoaded, selected, onToggle, onAction, canReopen, onReopened }: { f: any; fixStatus?: AcceptedFix; fixLoaded: boolean; selected: boolean; onToggle: () => void; onAction: (a: Pending['action']) => void; canReopen: boolean; onReopened: () => void }) {
   const [showHistory, setShowHistory] = useState(false);
   const pending = f.reviewStatus === 'pending';
   return (
@@ -247,6 +259,7 @@ function AnalysisCard({ f, selected, onToggle, onAction, canReopen, onReopened }
                 <b>{DECISION_LABEL[f.reviewDecision] ?? f.reviewStatus}</b> by {f.reviewedBy ?? '—'} on {fmtDate(f.reviewedAt)}{f.reviewComment ? ` — “${f.reviewComment}”` : ''}
               </Text>
             )}
+            {f.reviewStatus === 'approved' && f.reviewDecision === 'fix_accepted' && (fixStatus || !fixLoaded) && <FixStatusNote s={fixStatus} />}
           </div>
         </Group>
         <Group gap={6} wrap="nowrap">

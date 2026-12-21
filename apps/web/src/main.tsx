@@ -14,6 +14,7 @@ import { AutomationPage } from './pages/Automation';
 import { ExecutionPage } from './pages/Execution';
 import { AnalysisPage } from './pages/Analysis';
 import { ReportsPage } from './pages/Reports';
+import { AssistantPage } from './pages/Assistant';
 import { SettingsPage } from './pages/Settings';
 import { ResultsPage } from './pages/Results';
 import { ResultDetailsPage } from './pages/ResultDetails';
@@ -43,6 +44,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               <Route path="/runs/:id" element={<RunDetailsPage />} />
               <Route path="/tests/:id" element={<TestHistoryPage />} />
               <Route path="/analysis" element={<AnalysisPage />} />
+              <Route path="/assistant" element={<AssistantPage />} />
+              <Route path="/assistant/:id" element={<AssistantPage />} />
               <Route path="/reports" element={<ReportsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
             </Route>
