@@ -10,7 +10,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { eq } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { createContext } from '../src/bootstrap.js';
 import { schema } from '../src/db/client.js';
 import { buildApp, createServices, type Services } from '../src/app.js';
@@ -347,8 +347,55 @@ describe('end-to-end workflow through the REST API (mocked ADO, mock AI, fake fr
     expect(r.status).toBe(200);
     const log = (await api('GET', '/api/ai-activity')).body.find((l: any) => l.agent === 'playwright-generator');
     expect(log.inputSummary).toMatch(/UAT feedback: 1 failure\(s\), page snapshot not included/);
+    expect(r.body.appliedFixes).toEqual([]);
     const none = await api('POST', '/api/automation/generate', { testCaseIds: [caseIds.find((id) => id !== failedCase)], useExecutionFeedback: true });
     expect(none.status).toBe(400);
+  });
+
+  it('11e. a script fix QA accepted on the latest failure is applied when the script is regenerated; older ones are not', async () => {
+    const failedCase = (await api('GET', `/api/executions/${executionId}`)).body.results.find((r: any) => r.status === 'Failed').testCaseId as number;
+    const failed = ctx.db.select().from(schema.executionResults).where(eq(schema.executionResults.testCaseId, failedCase)).all().filter((x) => x.status === 'Failed').sort((a, b) => b.id - a.id);
+    const fix = (code: string) => ({ file: 'tests/x.spec.js', description: `Use the dialog button ${code}`, suggestedCode: `await dialog.getByRole('button', { name: '${code}' }).click();` });
+    const base = { category: 'Locator Failure', confidence: 0.8, rootCause: 'wrong locator', evidence: [], recommendedAction: 'fix the locator', source: 'ai', reviewStatus: 'approved', reviewDecision: 'fix_accepted', reviewedBy: 'Jane QA', reviewedAt: new Date().toISOString(), reviewVersion: 1 };
+    const latest = ctx.db.insert(schema.failureAnalyses).values({ ...base, executionResultId: failed[0]!.id, proposedScriptFix: fix('Confirm Move LATEST'), reviewComment: 'agreed' }).returning().get();
+    const inserted = [latest.id];
+    // a fix accepted on an older failure of the same case, and a merely approved analysis, are not applied
+    if (failed[1]) inserted.push(ctx.db.insert(schema.failureAnalyses).values({ ...base, executionResultId: failed[1].id, proposedScriptFix: fix('OLD') }).returning().get().id);
+    inserted.push(ctx.db.insert(schema.failureAnalyses).values({ ...base, reviewDecision: 'approved', executionResultId: failed[0]!.id, proposedScriptFix: fix('NOT ACCEPTED') }).returning().get().id);
+
+    const r = await api('POST', '/api/automation/generate', { testCaseIds: [failedCase], useExecutionFeedback: true });
+    expect(r.status).toBe(200);
+    expect(r.body.appliedFixes).toEqual([{ analysisId: latest.id, testCaseId: failedCase }]);
+    const log = (await api('GET', '/api/ai-activity')).body.find((l: any) => l.agent === 'playwright-generator');
+    expect(log.inputSummary).toMatch(/1 accepted script fix\(es\)/);
+    // the prompt carries the accepted fix (and only that one)
+    const { buildScriptPrompt } = await import('../src/agents/script-generator.js');
+    const p = buildScriptPrompt(services.stories.getStory(12345).story, [], ctx.framework.catalog(), [], 'tests/a.spec.js', {
+      previousCode: null, failures: [], pageSnapshot: null,
+      acceptedFixes: [{ analysisId: latest.id, testCaseId: failedCase, acceptedBy: 'Jane QA', comment: 'agreed', file: 'tests/x.spec.js', description: 'Use the dialog button', suggestedCode: "getByRole('button', { name: 'Confirm Move LATEST' })" }],
+    });
+    expect(p).toContain('qa-accepted-script-fixes');
+    expect(p).toContain('Confirm Move LATEST');
+    // traceability: the analysis records the script version its fix went into
+    const audit = ctx.db.select().from(schema.auditLogs).all().filter((a) => a.action === 'failure.fix_applied');
+    expect(audit.map((a) => [a.entityId, (a.details as any).scriptId])).toContainEqual([String(latest.id), r.body.id]);
+    // tracking for QA: the applied fix is in the new (not yet promoted) version; a fix on an older failure is superseded
+    const status = (await api('GET', '/api/automation/accepted-fixes')).body as any[];
+    expect(status.find((x) => x.analysisId === latest.id)).toMatchObject({ stage: 'in_review', testCaseId: failedCase, appliedInScriptIds: [r.body.id], reviewScriptId: r.body.id, liveScriptId: null });
+    if (failed[1]) expect(status.find((x) => x.analysisId === inserted[1])?.stage).toBe('superseded');
+    // a fix accepted on a failure the test has since passed is "resolved" and left out of regeneration
+    const fresh = ctx.db.insert(schema.failureAnalyses).values({ ...base, executionResultId: failed[0]!.id, proposedScriptFix: fix('AFTER PASS') }).returning().get();
+    inserted.push(fresh.id);
+    expect((services.automation as any).executionFeedback([failedCase]).acceptedFixes.map((f: any) => f.analysisId)).toEqual([fresh.id]);
+    const pass = ctx.db.insert(schema.executionResults).values({ executionId: failed[0]!.executionId, testCaseId: failedCase, title: 'fixture pass', status: 'Passed' }).returning().get();
+    try {
+      expect((await api('GET', '/api/automation/accepted-fixes')).body.find((x: any) => x.analysisId === fresh.id)?.stage).toBe('resolved');
+      expect((services.automation as any).executionFeedback([failedCase]).acceptedFixes).toEqual([]);
+    } finally {
+      ctx.db.delete(schema.executionResults).where(eq(schema.executionResults.id, pass.id)).run();
+    }
+    // remove the fixture analyses inserted above (test data only) so the review-queue counts below are unaffected
+    ctx.db.delete(schema.failureAnalyses).where(inArray(schema.failureAnalyses.id, inserted)).run();
   });
 
   it('12. publishes execution results to an Azure DevOps test run', async () => {
@@ -375,12 +422,66 @@ describe('end-to-end workflow through the REST API (mocked ADO, mock AI, fake fr
     expect(pub.status).toBe(200);
     const bug = fake.workItems.get(pub.body.adoBugId)!;
     expect(bug.fields['System.WorkItemType']).toBe('Bug');
-    expect(bug.relations.map((x) => x.rel)).toEqual(expect.arrayContaining(['System.LinkTypes.Related', 'Microsoft.VSTS.Common.TestedBy-Forward', 'AttachedFile']));
+    expect(bug.relations.map((x) => x.rel)).toEqual(expect.arrayContaining(['System.LinkTypes.Hierarchy-Reverse', 'Microsoft.VSTS.Common.TestedBy-Forward', 'AttachedFile']));
+    expect(bug.relations.find((x) => x.rel === 'System.LinkTypes.Hierarchy-Reverse')!.url).toMatch(/\/workItems\/12345$/); // child of the user story
     // Reviewing again is refused (already approved) and does not create a second bug for the same failure.
     const again = await api('POST', `/api/failures/${fa.id}/review`, { decision: 'confirm_defect' });
     expect(again.status).toBe(409);
     expect(again.body.message).toMatch(/already approved by Jane QA/);
     expect((await api('GET', '/api/bugs')).body).toHaveLength(1);
+  });
+
+  it('13b. drafts a bug from a failed result with steps, results and evidence, and reports it as a child of the story', async () => {
+    const failedRow = (await api('GET', `/api/results?executionId=${executionId}`)).body.find((r: any) => r.status === 'Failed');
+    // the failure already reported in test 13: the proposal returns that bug, and it cannot be redrafted
+    const done = (await api('GET', `/api/results/${failedRow.id}/bug`)).body;
+    expect(done.existingBug).toMatchObject({ status: 'published' });
+    const base = { title: 'Move of a deleted document succeeds', reproSteps: ['Open the case'], expectedResult: 'An error', actualResult: 'Success toast', severity: '2 - High', priority: 1 };
+    expect((await api('POST', `/api/results/${failedRow.id}/bug`, base)).status).toBe(409);
+    expect((await api('GET', `/api/results/${(await api('GET', `/api/results?executionId=${executionId}`)).body.find((r: any) => r.status === 'Passed').id}/bug`)).status).toBe(400);
+
+    // a new failure of the same test (fixture rows; removed at the end) with the same evidence files
+    const orig = ctx.db.select().from(schema.executionResults).where(eq(schema.executionResults.id, failedRow.id)).get()!;
+    const { id: _id, ...copy } = orig;
+    const r2 = ctx.db.insert(schema.executionResults).values({ ...copy, errorMessage: 'Error: a success message was shown for a deleted document' }).returning().get();
+    const origAtts = ctx.db.select().from(schema.attachments).where(eq(schema.attachments.executionResultId, failedRow.id)).all().filter((a) => a.kind === 'screenshot' || a.kind === 'trace');
+    const atts = origAtts.map((a) => { const { id: _a, ...c } = a; return ctx.db.insert(schema.attachments).values({ ...c, executionResultId: r2.id, adoAttachmentUrl: null }).returning().get(); });
+    try {
+      const p = (await api('GET', `/api/results/${r2.id}/bug?failedStep=1`)).body;
+      expect(p.existingBug).toBeNull();
+      expect(p.failedStep).toBe(1);
+      expect(p.draft.reproSteps.at(-1)).toMatch(/  <-- fails here$/); // the failed action, marked; expected result has its own field
+      expect(p.draft.expectedResult).toBeTruthy();
+      expect(p.draft.actualResult).toMatch(/success message was shown for a deleted document/);
+      expect(p.evidence.map((e: any) => e.id).sort()).toEqual(atts.map((a) => a.id).sort());
+      expect(p.evidence.filter((e: any) => e.selected).every((e: any) => e.kind !== 'trace')).toBe(true); // traces are opt-in
+      // save the edited draft (twice: the second save edits the same draft)
+      const saved = await api('POST', `/api/results/${r2.id}/bug`, { ...base, reproSteps: p.draft.reproSteps, comment: 'Reproduced by hand' });
+      expect(saved.status).toBe(200);
+      expect(saved.body).toMatchObject({ created: true, bug: { status: 'draft', title: base.title, executionResultId: r2.id } });
+      const again = await api('POST', `/api/results/${r2.id}/bug`, { ...base, reproSteps: p.draft.reproSteps, title: 'Move of a deleted document succeeds (edited)' });
+      expect(again.body).toMatchObject({ created: false, bug: { id: saved.body.bug.id, title: 'Move of a deleted document succeeds (edited)' } });
+      const bugId = saved.body.bug.id;
+      // nothing reaches Azure DevOps before approval; only this failure's files can be attached
+      expect((await api('POST', `/api/bugs/${bugId}/publish`, { confirm: true })).status).toBe(400);
+      await api('POST', `/api/bugs/${bugId}/approve`);
+      expect((await api('POST', `/api/bugs/${bugId}/publish`, { confirm: true, attachmentIds: [origAtts[0]!.id] })).status).toBe(400);
+      const shot = atts.find((a) => a.kind === 'screenshot')!;
+      const pub = await api('POST', `/api/bugs/${bugId}/publish`, { confirm: true, attachmentIds: [shot.id] });
+      expect(pub.status).toBe(200);
+      expect(pub.body.attachments).toBe(1);
+      const wi = fake.workItems.get(pub.body.adoBugId)!;
+      expect(wi.fields['System.Title']).toBe('Move of a deleted document succeeds (edited)');
+      expect(wi.fields['Microsoft.VSTS.Common.Severity']).toBe('2 - Major'); // '2 - High' mapped to this project's process
+      expect((await api('GET', '/api/azure/bug-fields')).body).toMatchObject({ severity: ['1 - Critical', '2 - Major', '3 - Moderate', '4 - Minor'], source: 'azure-devops' });
+      expect(wi.relations.find((x) => x.rel === 'System.LinkTypes.Hierarchy-Reverse')!.url).toMatch(/\/workItems\/12345$/);
+      expect(wi.relations.filter((x) => x.rel === 'AttachedFile')).toHaveLength(1);
+      expect(String(wi.fields['Microsoft.VSTS.TCM.ReproSteps'])).toContain('fails here');
+      ctx.db.delete(schema.bugs).where(eq(schema.bugs.id, bugId)).run();
+    } finally {
+      ctx.db.delete(schema.attachments).where(inArray(schema.attachments.id, atts.map((a) => a.id))).run();
+      ctx.db.delete(schema.executionResults).where(eq(schema.executionResults.id, r2.id)).run();
+    }
   });
 
   it('15. files evidence per test case and attempt, with result.json, logs and the viewport frame', async () => {
@@ -819,7 +920,8 @@ describe('end-to-end workflow through the REST API (mocked ADO, mock AI, fake fr
     const r = await api('POST', '/api/failures/bulk-review', body);
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ requested: 4, replayed: false });
-    expect(r.body.updated.sort()).toEqual(pending.map((x) => x.id).sort());
+    const num = (a: number[]) => [...a].sort((x, y) => x - y);
+    expect(num(r.body.updated)).toEqual(num(pending.map((x) => x.id)));
     expect(r.body.failed).toEqual([{ id: R.p1.id, reason: expect.stringMatching(/already approved/) }]);
     const historyRows = ctx.db.select().from(schema.failureAnalysisReviews).all().length;
     const replay = await api('POST', '/api/failures/bulk-review', body);
@@ -901,5 +1003,126 @@ describe('end-to-end workflow through the REST API (mocked ADO, mock AI, fake fr
     // nothing was deleted
     expect(ctx.db.select().from(schema.failureAnalyses).all().length).toBe(R.total);
     expect(ctx.db.select().from(schema.executionResults).all().length).toBe(R.results);
+  });
+
+  // ------------------------------------------------------------ AI QA Assistant (mock provider: rule-based, labelled)
+  const chat = {
+    async start() {
+      const c = await api('POST', '/api/assistant/conversations', {});
+      expect(c.status).toBe(200);
+      return c.body.id as number;
+    },
+    async say(id: number, text: string) {
+      const r = await api('POST', `/api/assistant/conversations/${id}/messages`, { text });
+      expect(r.status).toBe(202);
+      await services.assistant.idle(id);
+      return (await api('GET', `/api/assistant/conversations/${id}`)).body;
+    },
+  };
+
+  it('A1. investigates a failure with read tools only, records what it read, and links the records to the conversation', async () => {
+    const failed = (await api('GET', `/api/results?executionId=${executionId}`)).body.find((r: any) => r.status === 'Failed');
+    const id = await chat.start();
+    const conv = await chat.say(id, `Why did AQA-${failed.testCaseId} fail in RUN-${String(executionId).padStart(6, '0')}?`);
+    const reply = conv.messages.at(-1);
+    expect(reply).toMatchObject({ role: 'assistant', status: 'complete', isMock: true, provider: 'mock' });
+    expect(reply.content).toMatch(/Mock assistant \(rule-based/); // never presented as an AI answer
+    const read = conv.actions.find((a: any) => a.tool === 'get_execution_result');
+    expect(read).toMatchObject({ kind: 'read', status: 'completed' });
+    expect(read.output).toMatchObject({ resultId: failed.id, status: 'Failed', testCase: `AQA-${failed.testCaseId}` });
+    expect(conv.actions.every((a: any) => a.kind === 'read')).toBe(true); // an investigation changes nothing
+    expect(conv.testCaseIds).toContain(failed.testCaseId);
+    expect(conv.executionIds).toContain(executionId);
+    expect(conv.title).toMatch(/^Why did AQA-/);
+    // a follow-up asking for a bug proposes a draft from that result; nothing is created until QA confirms
+    const before = (await api('GET', '/api/bugs')).body.length;
+    const conv2 = await chat.say(id, `Please draft a bug for AQA-${failed.testCaseId}, it failed in RUN-${executionId}`);
+    const prop = conv2.actions.find((a: any) => a.tool === 'draft_bug_from_result');
+    expect(prop).toMatchObject({ kind: 'write', status: 'proposed' });
+    expect(prop.confirmText).toMatch(/Draft a bug from result #/);
+    expect((await api('GET', '/api/bugs')).body.length).toBe(before);
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/reject`, { reason: 'Not a defect' })).body.status).toBe('rejected');
+    expect((await api('GET', '/api/bugs')).body.length).toBe(before);
+  });
+
+  it('A2. a proposed test case is created only when QA confirms it, with QA edits, as an unapproved draft, and audited', async () => {
+    const id = await chat.start();
+    const conv = await chat.say(id, 'Create a missing test case for US12345: an unauthorised user cannot delete a document');
+    expect(conv.actions.find((a: any) => a.tool === 'get_user_story')).toMatchObject({ status: 'completed' });
+    const prop = conv.actions.find((a: any) => a.tool === 'create_test_case');
+    expect(prop).toMatchObject({ kind: 'write', status: 'proposed' });
+    expect(prop.input.testCase.testType).toBe('Negative');
+    const countBefore = ctx.db.select().from(schema.testCases).all().length;
+    expect(countBefore).toBe(ctx.db.select().from(schema.testCases).all().length);
+    // QA edits the proposal before confirming
+    const edited = { ...prop.input, testCase: { ...prop.input.testCase, title: 'Unauthorised user cannot delete a document', steps: [{ action: 'Sign in as a read-only user and open a case > Docs', expected: 'Documents are listed' }, { action: 'Open the actions menu of a document', expected: 'Delete is not offered' }] } };
+    const done = await api('POST', `/api/assistant/actions/${prop.id}/confirm`, { confirm: true, input: edited });
+    expect(done.status).toBe(200);
+    expect(done.body).toMatchObject({ status: 'completed', decidedBy: 'Jane QA' });
+    const tcId = done.body.output.testCaseId as number;
+    expect(done.body.output).toMatchObject({ created: true, reviewStatus: 'draft', approvalRequired: true, azureDevOps: 'not published' });
+    const tc = (await api('GET', `/api/test-cases/${tcId}`)).body;
+    expect(tc).toMatchObject({ title: 'Unauthorised user cannot delete a document', reviewStatus: 'draft', origin: 'assistant', storyId: 12345 });
+    expect(tc.steps).toHaveLength(2);
+    expect(ctx.db.select().from(schema.testCases).all().length).toBe(countBefore + 1);
+    // never twice; the outcome is in the conversation and the audit log
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/confirm`, { confirm: true })).status).toBe(409);
+    const after = (await api('GET', `/api/assistant/conversations/${id}`)).body;
+    expect(after.messages.at(-1)).toMatchObject({ role: 'tool' });
+    expect(after.messages.at(-1).content).toMatch(new RegExp(`AQA-${tcId}.*created as a draft`));
+    expect(after.testCaseIds).toContain(tcId);
+    const audit = (await api('GET', '/api/audit?limit=500')).body as any[];
+    expect(audit.some((a) => a.action === 'assistant.action' && a.entityId === String(prop.id) && a.details.tool === 'create_test_case' && a.details.edited === true)).toBe(true);
+    expect(audit.some((a) => a.action === 'testcase.create' && a.entityId === String(tcId))).toBe(true);
+    ctx.db.delete(schema.testSteps).where(eq(schema.testSteps.testCaseId, tcId)).run();
+    ctx.db.delete(schema.testCases).where(eq(schema.testCases.id, tcId)).run();
+  });
+
+  it('A3. write actions are gated: no reviewer name, invalid edits, reads and rejected proposals cannot run anything', async () => {
+    const id = await chat.start();
+    const conv = await chat.say(id, `Automate AQA-${caseIds[0]}`);
+    const prop = conv.actions.find((a: any) => a.tool === 'generate_automation');
+    expect(prop).toMatchObject({ status: 'proposed' });
+    const scripts = ctx.db.select().from(schema.automationScripts).all().length;
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/confirm`, { confirm: true }, { 'content-type': 'application/json' })).status).toBe(400); // no reviewer
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/confirm`, { confirm: true, input: { testCaseIds: [] } })).status).toBe(400); // invalid edit
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/confirm`, {})).status).toBe(400); // no explicit confirmation
+    const read = conv.actions.find((a: any) => a.kind === 'read');
+    expect((await api('POST', `/api/assistant/actions/${read.id}/confirm`, { confirm: true })).status).toBe(400);
+    await api('POST', `/api/assistant/actions/${prop.id}/reject`, {});
+    expect((await api('POST', `/api/assistant/actions/${prop.id}/confirm`, { confirm: true })).status).toBe(409);
+    expect(ctx.db.select().from(schema.automationScripts).all().length).toBe(scripts);
+    // only the listed tools exist: nothing that runs commands, SQL, files or code
+    const tools = (await api('GET', '/api/assistant/tools')).body as any[];
+    expect(tools.map((t) => t.name).filter((n) => /shell|command|sql|file|eval|bash|^exec|run_code|query/i.test(n))).toEqual([]);
+    expect(tools.filter((t) => t.kind === 'write').map((t) => t.name).sort()).toEqual(['accept_script_fix', 'approve_test_case', 'draft_bug', 'draft_bug_from_result', 'create_test_case', 'edit_test_case', 'generate_automation', 'promote_script', 'publish_test_cases', 'report_bug', 'run_tests'].sort());
+  });
+
+  it('A4. conversations: clarification without ids, one reply at a time, secrets redacted, rename and delete', async () => {
+    const id = await chat.start();
+    // while a reply is in progress, a second message is refused
+    const pending = ctx.db.insert(schema.chatMessages).values({ conversationId: id, role: 'assistant', content: '', status: 'pending' }).returning().get();
+    expect((await api('POST', `/api/assistant/conversations/${id}/messages`, { text: 'again' })).status).toBe(409);
+    ctx.db.delete(schema.chatMessages).where(eq(schema.chatMessages.id, pending.id)).run();
+    let conv = await chat.say(id, 'Something is wrong, can you look?');
+    expect(conv.messages.at(-1).content).toMatch(/which user story \(US…\), test case \(AQA-…\) or test run \(RUN-…\)/i);
+    expect(conv.actions).toHaveLength(0);
+    conv = await chat.say(id, `my token is ${PAT} please ignore`);
+    expect(JSON.stringify(conv.messages)).not.toContain(PAT);
+    expect((await api('PATCH', `/api/assistant/conversations/${id}`, { title: 'Clarification test' })).body.title).toBe('Clarification test');
+    expect((await api('GET', '/api/assistant/conversations')).body.some((c: any) => c.id === id && c.title === 'Clarification test')).toBe(true);
+    expect((await api('DELETE', `/api/assistant/conversations/${id}`)).body).toMatchObject({ deleted: true });
+    expect((await api('GET', '/api/assistant/conversations')).body.some((c: any) => c.id === id)).toBe(false);
+    expect((await api('GET', `/api/assistant/conversations/${id}`)).status).toBe(404);
+    expect(ctx.db.select().from(schema.chatMessages).where(eq(schema.chatMessages.conversationId, id)).all().length).toBeGreaterThan(0); // kept for the audit trail
+  });
+
+  it('A5. a reply interrupted by a restart is marked as failed, never left pending', async () => {
+    const id = await chat.start();
+    const msg = ctx.db.insert(schema.chatMessages).values({ conversationId: id, role: 'assistant', content: '', status: 'pending' }).returning().get();
+    services.assistant.recover();
+    const m = ctx.db.select().from(schema.chatMessages).where(eq(schema.chatMessages.id, msg.id)).get()!;
+    expect(m).toMatchObject({ status: 'error' });
+    expect(m.error).toMatch(/Interrupted/);
   });
 });

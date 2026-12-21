@@ -52,6 +52,7 @@ export function toScriptDto(row: typeof schema.automationScripts.$inferSelect): 
     createdAt: row.createdAt,
     promotedAt: row.promotedAt,
     approvedBy: row.approvedBy,
+    supersededBy: row.supersededBy ?? null,
   };
 }
 

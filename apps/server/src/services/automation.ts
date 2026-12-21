@@ -20,7 +20,7 @@ import { nowIso, toScriptDto } from './mappers.js';
 import type { TestCaseService } from './test-cases.js';
 import type { StoryService } from './stories.js';
 
-const { automationScripts, testCases, testCaseMappings, executionResults, attachments } = schema;
+const { automationScripts, testCases, testCaseMappings, executionResults, attachments, failureAnalyses } = schema;
 
 export class AutomationService {
   constructor(
@@ -33,6 +33,103 @@ export class AutomationService {
     const q = this.ctx.db.select().from(automationScripts);
     const rows = (storyId ? q.where(eq(automationScripts.storyId, storyId)) : q).orderBy(desc(automationScripts.id)).all();
     return rows.map(toScriptDto);
+  }
+
+  /**
+   * Tracks each accepted script fix ("Accept script fix" in AI Analysis) from acceptance to verification, so QA can
+   * follow every item and see its next step. Stages:
+   * - waiting: in no script yet; the next "Regenerate with UAT feedback" of targetScriptId applies it.
+   * - in_review: a regeneration included it in reviewScriptId, which is not promoted yet (review, then promote).
+   * - live: included in a promoted version (liveScriptId) but the test has not been rerun since (rerun it).
+   * - verified: rerun after the fix went live and passed (check).
+   * - still_failing: rerun after the fix went live and failed again (check; see its new analysis).
+   * - resolved: never applied, but the test has passed since that failure; regeneration skips it.
+   * - superseded: never applied, and the test has failed again since; regeneration skips this older fix.
+   * Only Passed/Failed results count as a rerun (blocked or not-run results say nothing about the fix).
+   */
+  acceptedFixStatus(storyId?: number) {
+    const rows = this.ctx.db
+      .select({ analysis: failureAnalyses, result: executionResults })
+      .from(failureAnalyses)
+      .innerJoin(executionResults, eq(failureAnalyses.executionResultId, executionResults.id))
+      .where(eq(failureAnalyses.reviewDecision, 'fix_accepted'))
+      .orderBy(desc(failureAnalyses.id))
+      .all()
+      .filter((x) => x.analysis.reviewStatus === 'approved' && x.analysis.proposedScriptFix && x.result.testCaseId !== null);
+    if (!rows.length) return [];
+    const caseIds = [...new Set(rows.map((x) => x.result.testCaseId as number))];
+    const caseStory = new Map(this.ctx.db.select({ id: testCases.id, storyId: testCases.storyId }).from(testCases).where(inArray(testCases.id, caseIds)).all().map((c) => [c.id, c.storyId]));
+    // Passed/Failed results of these cases, newest first, with when their run was requested.
+    const results = this.ctx.db
+      .select({ id: executionResults.id, testCaseId: executionResults.testCaseId, status: executionResults.status, executionId: executionResults.executionId, requestedAt: schema.executionRequests.requestedAt })
+      .from(executionResults)
+      .innerJoin(schema.executionRequests, eq(executionResults.executionId, schema.executionRequests.id))
+      .where(inArray(executionResults.testCaseId, caseIds))
+      .orderBy(desc(executionResults.id))
+      .all()
+      .filter((r) => r.status === 'Passed' || r.status === 'Failed');
+    const latestFailed = new Map<number, number>();
+    const latestPassed = new Map<number, number>();
+    for (const r of results) {
+      if (r.testCaseId === null) continue;
+      if (r.status === 'Failed' && !latestFailed.has(r.testCaseId)) latestFailed.set(r.testCaseId, r.id);
+      if (r.status === 'Passed' && !latestPassed.has(r.testCaseId)) latestPassed.set(r.testCaseId, r.id);
+    }
+    const applied = new Map<number, number[]>();
+    for (const a of this.ctx.db.select().from(schema.auditLogs).where(eq(schema.auditLogs.action, 'failure.fix_applied')).orderBy(desc(schema.auditLogs.id)).all()) {
+      const sid = Number((a.details as { scriptId?: number } | null)?.scriptId);
+      const id = Number(a.entityId);
+      if (!sid || !id) continue;
+      const list = applied.get(id) ?? [];
+      if (!list.includes(sid)) list.push(sid);
+      applied.set(id, list);
+    }
+    const allScripts = this.ctx.db.select().from(automationScripts).orderBy(desc(automationScripts.id)).all();
+    const scriptById = new Map(allScripts.map((x) => [x.id, x]));
+    const current = allScripts.filter((x) => x.status !== 'rejected');
+    const runLabel = (id: number) => `RUN-${String(id).padStart(6, '0')}`;
+    return rows
+      .map(({ analysis: a, result: r }) => {
+        const testCaseId = r.testCaseId as number;
+        const sId = caseStory.get(testCaseId) ?? null;
+        // Versions that took the fix, ignoring ones a reviewer rejected outright (replaced versions still count).
+        const appliedIn = (applied.get(a.id) ?? []).filter((id) => {
+          const sc = scriptById.get(id);
+          return sc && !(sc.status === 'rejected' && !sc.supersededBy && !sc.promotedAt);
+        });
+        const promotedWithFix = appliedIn.map((id) => scriptById.get(id)!).filter((sc) => sc.promotedAt).sort((x, y) => x.id - y.id);
+        const live = promotedWithFix[0] ?? null; // first version with the fix that went into the regression pack
+        const inReview = appliedIn.map((id) => scriptById.get(id)!).find((sc) => ['staged', 'validated', 'validation_failed'].includes(sc.status)) ?? null;
+        const target = current.find((sc) => sc.storyId === sId && (sc.testCaseIds as number[]).includes(testCaseId)) ?? null;
+        const fix = a.proposedScriptFix as { description?: string };
+        const check = live ? results.find((x) => x.testCaseId === testCaseId && x.requestedAt > (live.promotedAt as string)) ?? null : null;
+        let stage: 'waiting' | 'in_review' | 'live' | 'verified' | 'still_failing' | 'resolved' | 'superseded';
+        if (live) stage = !check ? 'live' : check.status === 'Passed' ? 'verified' : 'still_failing';
+        else if (inReview) stage = 'in_review';
+        else if (latestFailed.get(testCaseId) !== r.id) stage = 'superseded';
+        else if ((latestPassed.get(testCaseId) ?? 0) > r.id) stage = 'resolved';
+        else stage = 'waiting';
+        return {
+          analysisId: a.id,
+          testCaseId,
+          storyId: sId,
+          runId: runLabel(r.executionId),
+          resultId: r.id,
+          description: redact(String(fix.description ?? '')).slice(0, 600),
+          acceptedBy: a.reviewedBy,
+          acceptedAt: a.reviewedAt,
+          stage,
+          appliedInScriptIds: appliedIn,
+          reviewScriptId: !live && inReview ? inReview.id : null,
+          reviewScriptStatus: !live && inReview ? inReview.status : null,
+          liveScriptId: live?.id ?? null,
+          liveSince: live?.promotedAt ?? null,
+          check: check ? { runId: runLabel(check.executionId), executionId: check.executionId, resultId: check.id, status: check.status } : null,
+          targetScriptId: target?.id ?? null,
+          targetScriptStatus: target?.status ?? null,
+        };
+      })
+      .filter((x) => !storyId || x.storyId === storyId);
   }
 
   get(id: number) {
@@ -59,17 +156,40 @@ export class AutomationService {
    * failed results, and (only with AI_SEND_PAGE_SNAPSHOTS=true) a sanitised page snapshot of one failure.
    */
   private executionFeedback(testCaseIds: number[]): ExecutionFeedback {
-    const failed = this.ctx.db
+    const results = this.ctx.db
       .select()
       .from(executionResults)
       .where(inArray(executionResults.testCaseId, testCaseIds))
       .orderBy(desc(executionResults.id))
-      .all()
-      .filter((r) => r.status === 'Failed');
+      .all();
+    const failed = results.filter((r) => r.status === 'Failed');
     const latestPerCase = new Map<number, (typeof failed)[number]>();
     for (const r of failed) if (r.testCaseId !== null && !latestPerCase.has(r.testCaseId)) latestPerCase.set(r.testCaseId, r);
+    // Cases that passed after their latest failure: an accepted fix for that failure is no longer needed.
+    const passedSince = new Set(results.filter((r) => r.status === 'Passed' && r.testCaseId !== null && r.id > (latestPerCase.get(r.testCaseId)?.id ?? Infinity)).map((r) => r.testCaseId as number));
     if (!latestPerCase.size) throw badRequest('There are no failed UAT results for these test cases to learn from. Run them first, or generate without feedback.');
     const failures = [...latestPerCase.values()].map((r) => ({ testCaseId: r.testCaseId, title: r.title, error: redact(r.errorMessage ?? '(no error message)').slice(0, 1500) }));
+    // Script corrections QA accepted ("Accept script fix") on the analysis of each case's latest failure. Fixes on
+    // older failures are left out: they were proposed against an earlier run and may no longer apply. So are fixes
+    // for cases that have passed since that failure (status "resolved" in acceptedFixStatus).
+    const latestIds = [...latestPerCase.values()].map((r) => r.id);
+    const acceptedFixes: ExecutionFeedback['acceptedFixes'] = [];
+    const accepted = this.ctx.db.select().from(failureAnalyses).where(inArray(failureAnalyses.executionResultId, latestIds)).orderBy(desc(failureAnalyses.id)).all()
+      .filter((a) => a.reviewStatus === 'approved' && a.reviewDecision === 'fix_accepted' && a.proposedScriptFix);
+    for (const r of latestPerCase.values()) {
+      const a = accepted.find((x) => x.executionResultId === r.id);
+      if (!a || (r.testCaseId !== null && passedSince.has(r.testCaseId))) continue;
+      const fix = a.proposedScriptFix as { file?: string; description?: string; suggestedCode?: string };
+      acceptedFixes.push({
+        analysisId: a.id,
+        testCaseId: r.testCaseId,
+        acceptedBy: a.reviewedBy,
+        comment: a.reviewComment ? redact(a.reviewComment).slice(0, 1000) : null,
+        file: String(fix.file ?? ''),
+        description: redact(String(fix.description ?? '')).slice(0, 2000),
+        suggestedCode: redact(String(fix.suggestedCode ?? '')).slice(0, 6000),
+      });
+    }
     let pageSnapshot: string | null = null;
     if (this.ctx.config.ai.sendPageSnapshots) {
       for (const r of latestPerCase.values()) {
@@ -99,7 +219,7 @@ export class AutomationService {
     }
     const scripts = this.ctx.db.select().from(automationScripts).orderBy(desc(automationScripts.id)).all();
     const previous = scripts.find((s) => s.testCaseIds.some((id) => testCaseIds.includes(id)) && (s.status === 'promoted' || s.status === 'validated')) ?? null;
-    return { previousCode: previous ? previous.code.slice(0, 60_000) : null, failures, pageSnapshot };
+    return { previousCode: previous ? previous.code.slice(0, 60_000) : null, failures, pageSnapshot, acceptedFixes };
   }
 
   async generate(testCaseIds: number[], actor: string, opts: { useExecutionFeedback?: boolean } = {}) {
@@ -170,8 +290,10 @@ export class AutomationService {
       this.ctx.db.update(testCases).set({ automationStatus: validation.ok ? 'Script Validated' : 'Script Generated', updatedAt: nowIso() }).where(eq(testCases.id, c.id)).run();
       this.cases.upsertMapping(c.id, storyId, { scriptId: row.id, scriptPath: targetPath });
     }
-    this.ctx.audit.record(actor, 'script.generate', 'automation_script', row.id, { storyId, testCaseIds, fileName, valid: validation.ok, provider: res.provider, isMock: res.isMock, usedExecutionFeedback: Boolean(feedback), pageSnapshotSent: Boolean(feedback?.pageSnapshot) });
-    return { ...toScriptDto(row), notes: row.generationNotes };
+    this.ctx.audit.record(actor, 'script.generate', 'automation_script', row.id, { storyId, testCaseIds, fileName, valid: validation.ok, provider: res.provider, isMock: res.isMock, usedExecutionFeedback: Boolean(feedback), pageSnapshotSent: Boolean(feedback?.pageSnapshot), acceptedFixAnalysisIds: feedback?.acceptedFixes.map((f) => f.analysisId) ?? [] });
+    // Each accepted fix records the script version it was given to (traceability from the analysis to the script).
+    for (const f of feedback?.acceptedFixes ?? []) this.ctx.audit.record(actor, 'failure.fix_applied', 'failure_analysis', f.analysisId, { scriptId: row.id, testCaseId: f.testCaseId, valid: validation.ok });
+    return { ...toScriptDto(row), notes: row.generationNotes, appliedFixes: feedback?.acceptedFixes.map((f) => ({ analysisId: f.analysisId, testCaseId: f.testCaseId })) ?? [] };
   }
 
   async revalidate(id: number, actor: string) {

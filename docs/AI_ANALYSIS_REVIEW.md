@@ -14,6 +14,14 @@ QA reviews every AI failure analysis in **AI Analysis › Review queue**. A revi
 - Each decision carries the `reviewVersion` the reviewer saw. If the analysis changed meanwhile, the decision is refused (409); nothing is overwritten.
 - **Reopen** (back to Pending): QA leads only (`QA_LEADS`), with a reason. It is not possible while the analysis has a bug draft or bug; reject the draft first.
 - Bulk approval never creates bug drafts: confirming a defect is an individual decision.
+- **Accept script fix** (individual only) approves the analysis and accepts its proposed script correction. It does not edit any script by itself. The next **Regenerate with UAT feedback** for that test case (Automation Management › Review) passes the accepted fix to the script generator as `qa-accepted-script-fixes`, with the description, suggested code and the reviewer's comment. Only fixes accepted on the analysis of each test case's **latest** failure are used; a fix on an older failure was made for an earlier run and is skipped. The generator applies each fix, also to other tests that share the same failing step, unless the page evidence contradicts it. The new version is staged and validated, and still needs approval before promotion. Each applied fix is audited as `failure.fix_applied` with the id of the script version it went into, and the regeneration response lists them (`appliedFixes`). Bulk approval records "approved", not "fix accepted", so it never feeds a fix into regeneration.
+- **Script fixes tab (Automation Management).** Every accepted fix is listed there as its own item and tracked until a rerun confirms it (`GET /api/automation/accepted-fixes?storyId=`). The left menu shows how many need a next step, and each accepted analysis in AI Analysis links to its row. Stages and the button each row shows:
+  1. **Regenerate** (`waiting`): in no script yet → *Regenerate script #N*. All waiting fixes of that script go into one new version, which opens for review.
+  2. **Review & promote** (`in_review`): in a new version that is not promoted → *Review & promote #N*.
+  3. **Rerun the test** (`live`): in a promoted version, test not run since → *Rerun AQA-x* (requests and approves a Retest run after a confirmation; several rows can be selected).
+  - **Verified**: passed in a run requested after the fix went live. **Still failing**: failed in such a run → open its newest analysis.
+  - **Not needed** (`resolved`): never applied, but the test has passed since; regeneration leaves it out. **Superseded**: never applied, and the test failed again later; regeneration skips it.
+  Only Passed/Failed results count; blocked or not-run results say nothing about a fix.
 
 ## Queue order
 
@@ -54,3 +62,11 @@ Migration `0004_analysis_review` turned the earlier statuses into this model: `c
 ## Dashboard
 
 *AI failure analysis reviews*: Pending, Approved and Dismissed counts (actual review statuses), each linking to its view.
+
+## Confirm defect & draft bug from a result
+
+On a failed result (Execution Centre › record), **Confirm defect & draft bug** opens the bug prefilled from the run: the test case's preconditions and steps up to the failed step (marked `<-- fails here`), that step's expected result, the actual result from the AI analysis and the test error, a suggested severity, and the failure's screenshots and recordings as proof (the final attempt's are pre-selected; traces are opt-in). Everything is editable.
+
+- **Save draft** stores the bug draft in the platform and marks the result's pending AI analysis "defect confirmed". Nothing is sent to Azure DevOps.
+- **Approve & report to Azure DevOps** asks for confirmation, approves the content (recorded as the reviewer) and creates the Bug in Azure DevOps as a **child of the user story**, Tested By the Azure test case when there is one, with the selected evidence attached.
+- One bug per failure: opening the button again edits the same draft; once reported, the button links to the Azure DevOps bug.

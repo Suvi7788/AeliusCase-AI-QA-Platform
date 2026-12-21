@@ -82,6 +82,13 @@ export class FakeAzureDevOps {
     if (!p.startsWith(proj)) return this.json(404, { message: 'not found' });
     const r = p.slice(proj.length);
 
+    // ---- work item type fields: this project's process names severities like the real AeliusCase project
+    const fieldMatch = r.match(/^\/_apis\/wit\/workitemtypes\/Bug\/fields\/([\w.]+)$/i);
+    if (fieldMatch && method === 'GET') {
+      const values: Record<string, string[]> = { 'Microsoft.VSTS.Common.Severity': ['1 - Critical', '2 - Major', '3 - Moderate', '4 - Minor'], 'Microsoft.VSTS.Common.Priority': ['1', '2', '3', '4'] };
+      return this.json(200, { referenceName: fieldMatch[1], allowedValues: values[fieldMatch[1]!] ?? [] });
+    }
+
     // ---- work items
     let m = r.match(/^\/_apis\/wit\/workitems\/(\d+)$/i);
     if (m && method === 'GET') {

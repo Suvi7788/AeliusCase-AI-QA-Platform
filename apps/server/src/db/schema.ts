@@ -492,3 +492,76 @@ export const auditLogs = sqliteTable(
   },
   (t) => [index('audit_entity_idx').on(t.entityType, t.entityId)],
 );
+
+// ------------------------------------------------------------------ AI QA Assistant (chat)
+
+/**
+ * A chat with the AI QA Assistant. Related ids are collected from the tools it used, so a conversation can be found
+ * from a story, test case, run or Azure DevOps item. Deleting hides it (deleted_at); its audit trail is kept.
+ */
+export const chatConversations = sqliteTable(
+  'chat_conversations',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    title: text('title').notNull(),
+    createdBy: text('created_by').notNull(),
+    storyIds: text('story_ids', { mode: 'json' }).$type<number[]>().notNull().default(sql`'[]'`),
+    testCaseIds: text('test_case_ids', { mode: 'json' }).$type<number[]>().notNull().default(sql`'[]'`),
+    executionIds: text('execution_ids', { mode: 'json' }).$type<number[]>().notNull().default(sql`'[]'`),
+    adoWorkItemIds: text('ado_work_item_ids', { mode: 'json' }).$type<number[]>().notNull().default(sql`'[]'`),
+    createdAt: createdAt(),
+    updatedAt: text('updated_at').notNull().default(now),
+    deletedAt: text('deleted_at'),
+    deletedBy: text('deleted_by'),
+  },
+  (t) => [index('chat_conv_updated_idx').on(t.updatedAt)],
+);
+
+/** One message: role user | assistant | tool (a confirmed action's result, kept in the conversation's context). */
+export const chatMessages = sqliteTable(
+  'chat_messages',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    conversationId: integer('conversation_id').notNull().references(() => chatConversations.id),
+    role: text('role').notNull(),
+    content: text('content').notNull(),
+    /** complete | pending (Claude is working) | error */
+    status: text('status').notNull().default('complete'),
+    /** What Claude is doing while pending, e.g. "Reading RUN-000073". */
+    progress: text('progress'),
+    error: text('error'),
+    provider: text('provider'),
+    model: text('model'),
+    isMock: integer('is_mock', { mode: 'boolean' }).notNull().default(false),
+    createdBy: text('created_by'),
+    createdAt: createdAt(),
+  },
+  (t) => [index('chat_msg_conv_idx').on(t.conversationId)],
+);
+
+/**
+ * A tool the assistant used (read: run at once) or proposed (write: waits for QA confirmation). Every write is
+ * executed only from an explicit confirmation, through the same service and approval gates as the rest of the app.
+ */
+export const chatActions = sqliteTable(
+  'chat_actions',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    conversationId: integer('conversation_id').notNull().references(() => chatConversations.id),
+    messageId: integer('message_id').notNull().references(() => chatMessages.id),
+    tool: text('tool').notNull(),
+    kind: text('kind').notNull(), // read | write
+    input: text('input', { mode: 'json' }).$type<unknown>(),
+    reason: text('reason'),
+    /** read: completed | failed. write: proposed -> running -> completed | failed, or rejected. */
+    status: text('status').notNull(),
+    summary: text('summary'),
+    output: text('output', { mode: 'json' }).$type<unknown>(),
+    error: text('error'),
+    decidedBy: text('decided_by'),
+    decidedAt: text('decided_at'),
+    executedAt: text('executed_at'),
+    createdAt: createdAt(),
+  },
+  (t) => [index('chat_act_conv_idx').on(t.conversationId), index('chat_act_status_idx').on(t.status)],
+);

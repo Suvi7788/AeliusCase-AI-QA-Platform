@@ -11,11 +11,13 @@ import {
   IconPlayerPlay,
   IconBrain,
   IconReportAnalytics,
+  IconMessageChatbot,
   IconSettings,
   IconListDetails,
   IconUser,
 } from '@tabler/icons-react';
 import { get, reviewer, apiToken } from '../api';
+import { TODO_STAGES, useAcceptedFixes } from './fixes';
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: IconLayoutDashboard },
@@ -25,6 +27,7 @@ const NAV = [
   { to: '/executions', label: 'Run Tests', icon: IconPlayerPlay },
   { to: '/results', label: 'Execution Centre', icon: IconListDetails },
   { to: '/analysis', label: 'AI Analysis', icon: IconBrain },
+  { to: '/assistant', label: 'AI QA Assistant', icon: IconMessageChatbot },
   { to: '/reports', label: 'Reports', icon: IconReportAnalytics },
   { to: '/settings', label: 'Settings & Status', icon: IconSettings },
 ];
@@ -32,6 +35,8 @@ const NAV = [
 export function Layout() {
   const [opened, { toggle }] = useDisclosure();
   const location = useLocation();
+  const acceptedFixes = useAcceptedFixes();
+  const fixTodo = (acceptedFixes.data ?? []).filter((x) => TODO_STAGES.includes(x.stage)).length;
   const [name, setName] = useState(reviewer.get());
   const [token, setToken] = useState(apiToken.get());
   const cfg = useQuery({ queryKey: ['config'], queryFn: () => get('/api/config') });
@@ -91,6 +96,7 @@ export function Layout() {
         <Stack gap={2}>
           {NAV.map((n) => (
             <NavLink
+              rightSection={n.to === '/automation' && fixTodo > 0 ? <Tooltip label={`${fixTodo} accepted script fix(es) need a next step`}><Badge size="sm" color="orange" circle>{fixTodo}</Badge></Tooltip> : undefined}
               key={n.to}
               component={RouterLink}
               to={n.to}

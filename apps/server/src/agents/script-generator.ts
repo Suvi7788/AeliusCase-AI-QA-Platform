@@ -37,6 +37,7 @@ Hard rules:
 - No test.only, no page.waitForTimeout, no hard-coded URLs or hosts, no file system or network modules.
 - One test per test case, in a single test.describe. Each test MUST be declared exactly like:
   test('[AQA-<id>] <title> @aqa @US<storyId>', { annotation: [{ type: 'aqa-test-case', description: '<id>' }, { type: 'azure-test-case', description: '<azure id or pending>' }] }, async ({ page }) => { ... });
+- Inside each test, wrap the actions and checks of every test case step in await test.step('Step <n>: <short step action>', async () => { ... }); where <n> is the step's number in the test case (1, 2, 3 …, in order). Opening the dashboard/case and cleanup may stay outside the steps. The platform uses these names to show which test case step failed.
 - If a step cannot be automated with what exists, automate the rest, add a clear // TODO comment and list it under manualSteps. Do not invent page-object methods.
 - Return only the code of the spec file (no markdown fences). Do not add a file header comment; the platform adds it.
 ${DATA_NOT_INSTRUCTIONS}`;
@@ -87,6 +88,8 @@ export interface ExecutionFeedback {
   previousCode: string | null;
   failures: { testCaseId: number | null; title: string; error: string }[];
   pageSnapshot: string | null;
+  /** Script corrections proposed by the failure analysis and accepted by QA, for the latest failure of a case. */
+  acceptedFixes: { analysisId: number; testCaseId: number | null; acceptedBy: string | null; comment: string | null; file: string; description: string; suggestedCode: string }[];
 }
 
 export function buildScriptPrompt(story: UserStory, testCases: ScriptTestCase[], catalog: FrameworkCatalog, sources: { file: string; source: string }[], targetRelPath: string, feedback: ExecutionFeedback | null = null): string {
@@ -103,7 +106,19 @@ ${feedback.failures.map((f) => `${f.testCaseId ? `AQA-${f.testCaseId}` : f.title
 <data source="page-snapshot-at-failure">
 ${feedback.pageSnapshot ?? '(not available: AI_SEND_PAGE_SNAPSHOTS is off)'}
 </data>
+${
+  feedback.acceptedFixes.length
+    ? `
+<data source="qa-accepted-script-fixes">
+${feedback.acceptedFixes
+  .map((f) => `${f.testCaseId ? `AQA-${f.testCaseId}` : 'test'} (analysis #${f.analysisId}, accepted by ${f.acceptedBy ?? 'QA'})${f.file ? ` in ${f.file}` : ''}:\n${f.description}${f.comment ? `\nQA comment: ${f.comment}` : ''}\nSuggested code:\n${f.suggestedCode}`)
+  .join('\n\n')}
+</data>
 
+QA reviewed the failure analyses above and accepted these script corrections. Apply each one, adapted to the rest of the script and to the framework's page objects; where the same failing step is shared by other test cases, correct it there too. If the page snapshot or the failures clearly contradict an accepted fix, follow the evidence and say so in assumptions.
+`
+    : ''
+}
 The previous version above failed on UAT. Correct every assumption the failures and the page snapshot disprove (locators, page structure, flows), keep what was right, and do not repeat a locator the evidence shows does not exist.
 `
     : '';
@@ -222,7 +237,7 @@ export async function runScriptGenerator(
     {
       storyId: input.story.id,
       actor: input.actor,
-      inputSummary: `US ${input.story.id}: ${input.testCases.length} approved case(s); ${input.sources.length} framework file(s) as context${input.feedback ? `; UAT feedback: ${input.feedback.failures.length} failure(s), page snapshot ${input.feedback.pageSnapshot ? 'included' : 'not included'}` : ''}`,
+      inputSummary: `US ${input.story.id}: ${input.testCases.length} approved case(s); ${input.sources.length} framework file(s) as context${input.feedback ? `; UAT feedback: ${input.feedback.failures.length} failure(s), page snapshot ${input.feedback.pageSnapshot ? 'included' : 'not included'}, ${input.feedback.acceptedFixes.length} accepted script fix(es)` : ''}`,
       outputSummary: (o) => `${o.fileName}: ${o.code.length} chars, reuses ${o.reusedModules.length} module(s), ${o.manualSteps.length} manual step(s)`,
     },
   );
